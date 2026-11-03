@@ -5,6 +5,8 @@ Push-Location $projectRoot
 try {
     & python scripts/check_release.py
     if ($LASTEXITCODE -ne 0) { throw 'Project version validation failed' }
+    & python -m unittest discover -s scripts -p 'test_*.py'
+    if ($LASTEXITCODE -ne 0) { throw 'Release script tests failed' }
     Push-Location (Join-Path $projectRoot 'frontend')
     try {
         if (-not $SkipInstall) {

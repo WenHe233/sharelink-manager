@@ -16,6 +16,19 @@ def gh(*args, missing_ok=False):
         raise RuntimeError(result.stderr.strip())
     return result.stdout
 
+def find_release(repo, tag):
+    # The REST tag endpoint omits drafts. gh also resolves their pending tags.
+    selected = gh('release', 'view', tag, '--repo', repo, '--json', 'databaseId', missing_ok=True)
+    if selected is None:
+        return None
+    release_id = json.loads(selected)['databaseId']
+    if type(release_id) is not int or release_id <= 0:
+        raise ValueError('Invalid release ID')
+    release = json.loads(gh('api', f'repos/{repo}/releases/{release_id}'))
+    if release['tag_name'] != tag:
+        raise RuntimeError('Release tag changed during lookup')
+    return release
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--tag', required=True)
@@ -32,9 +45,7 @@ def main():
     release_dir = ROOT / 'release'
     verify_artifacts(release_dir, version)
     names = artifact_names(version)
-    endpoint = f'repos/{repo}/releases/tags/{args.tag}'
-    existing = gh('api', endpoint, missing_ok=True)
-    release = json.loads(existing) if existing else None
+    release = find_release(repo, args.tag)
     if release and not release['draft']:
         if not set(names).issubset({asset['name'] for asset in release['assets']}):
             raise RuntimeError('Published release is incomplete; refusing to overwrite it')
@@ -48,7 +59,7 @@ def main():
     else:
         gh('release', 'edit', args.tag, '--repo', repo, '--title', 'sharelink-manager ' + args.tag, '--notes-file', notes)
     gh('release', 'upload', args.tag, *[str(release_dir / name) for name in names], '--repo', repo, '--clobber')
-    uploaded = json.loads(gh('api', endpoint))
+    uploaded = find_release(repo, args.tag)
     if not set(names).issubset({asset['name'] for asset in uploaded['assets'] if asset['state'] == 'uploaded'}):
         raise RuntimeError('Draft assets are not complete')
     with tempfile.TemporaryDirectory(prefix='sharelink-release-check-') as temporary:
@@ -58,7 +69,7 @@ def main():
         gh(*command)
         verify_artifacts(temporary, version)
     gh('release', 'edit', args.tag, '--repo', repo, '--draft=false', '--latest')
-    published = json.loads(gh('api', endpoint))
+    published = find_release(repo, args.tag)
     if published['draft']:
         raise RuntimeError('Release remains a draft')
     url = published['html_url']
