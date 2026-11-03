@@ -1,0 +1,128 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing vX.Y.Z tag to publish; leave empty to build only'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '0'
+      PYTHONUTF8: '1'
+      ONEDRIVE_TEST_SHARE_URL: ''
+      ONEDRIVE_TEST_PASSWORD: ''
+      ONEDRIVE_TEST_PROXY: ''
+    outputs:
+      tag: ${{ steps.request.outputs.tag }}
+      publish: ${{ steps.request.outputs.publish }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      artifact: ${{ steps.meta.outputs.artifact }}
+    steps:
+      - name: Resolve build request
+        id: request
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = ''
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $tag = ($env:REQUESTED_TAG ?? '').Trim() }
+          elseif ($env:GITHUB_REF.StartsWith('refs/tags/')) { $tag = $env:GITHUB_REF.Substring(10) }
+          if ($tag -and $tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Tag must be vX.Y.Z' }
+          $ref = if ($tag) { "refs/tags/$tag" } else { $env:GITHUB_SHA }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "publish=$($tag -ne '')".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.request.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Validate version and tag
+        id: meta
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.request.outputs.tag }}
+        run: |
+          if ($env:RELEASE_TAG) { python scripts/check_release.py --tag $env:RELEASE_TAG }
+          else { python scripts/check_release.py }
+          if ($LASTEXITCODE -ne 0) { throw 'Version validation failed' }
+          $version = (Get-Content wails.json -Raw | ConvertFrom-Json).info.productVersion
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read checkout commit' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          "artifact=windows-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
+      - name: Test, build and package Windows x64
+        shell: pwsh
+        run: ./scripts/build.ps1
+      - name: Verify packages and prepare notes
+        shell: pwsh
+        run: python scripts/check_release.py --artifacts release --notes release/RELEASE_NOTES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: |
+            release/sharelink-manager.exe
+            release/sharelink-manager-*-windows-x64.zip
+            release/sharelink-manager-*-source.zip
+            release/SHA256SUMS.txt
+            release/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release
+      - name: Upload draft, verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+        run: python3 scripts/publish_release.py --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"

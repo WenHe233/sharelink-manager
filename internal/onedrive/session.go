@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from OpenListTeam/OpenList drivers/onedrive_sharelink at
+// 31ae0f5bc93e2a6d80a808ebc718a4235dfd24e2. See UPSTREAM.md.
+package onedrive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/WenHe233/sharelink-manager/internal/cloud"
+	"golang.org/x/net/html"
+	"golang.org/x/net/publicsuffix"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
+const maxJSON = 32 << 20
+
+type accessError struct {
+	code    string
+	message string
+}
+
+func (e *accessError) Error() string    { return e.message }
+func access(code, message string) error { return &accessError{code, message} }
+
+type session struct {
+	http                   *http.Client
+	page, site, root, list string
+	created                time.Time
+}
+type Client struct {
+	HTTP     *http.Client
+	Link     cloud.Link
+	password string
+	mu       sync.Mutex
+	current  *session
+}
+
+func NewClient(link cloud.Link, password, proxy string) (*Client, error) {
+	h, err := cloud.NewHTTP(proxy)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{HTTP: h, Link: link, password: password}, nil
+}
+func sameOrigin(a, b string) bool {
+	x, ex := url.Parse(a)
+	y, ey := url.Parse(b)
+	if ex != nil || ey != nil || x.Scheme != "https" || y.Scheme != "https" || y.User != nil {
+		return false
+	}
+	xp, yp := x.Port(), y.Port()
+	if xp == "" {
+		xp = "443"
+	}
+	if yp == "" {
+		yp = "443"
+	}
+	return strings.EqualFold(x.Hostname(), y.Hostname()) && xp == yp
+}
+func safeRemote(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+func (c *Client) getSession(ctx context.Context) (*session, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current != nil && time.Since(c.current.created) < 20*time.Minute {
+		return c.current, nil
+	}
+	s, err := c.connect(ctx)
+	if err == nil {
+		c.current = s
+	}
+	return s, err
+}
+func (c *Client) expire(s *session) {
+	c.mu.Lock()
+	if c.current == s {
+		c.current = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) connect(ctx context.Context) (*session, error) {
+	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	h := *c.HTTP
+	h.Jar = jar
+	h.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 8 {
+			return access("redirect", "分享链接重定向次数过多")
+		}
+		if !sameOrigin(c.Link.URL, req.URL.String()) {
+			return access("login", "此分享需要微软账号登录，当前版本不支持")
+		}
+		return nil
+	}
+	readPage := func(method, raw string, body io.Reader) (string, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, method, raw, body)
+		if err != nil {
+			return "", nil, errors.New("分享链接格式无效")
+		}
+		req.Header.Set("User-Agent", userAgent)
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		resp, err := h.Do(req)
+		if err != nil {
+			var ae *accessError
+			if errors.As(err, &ae) {
+				return "", nil, ae
+			}
+			if ctx.Err() != nil {
+				return "", nil, ctx.Err()
+			}
+			return "", nil, errors.New("无法连接分享页面，请检查网络或代理")
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return "", nil, statusError(resp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return "", nil, errors.New("分享页面读取中断")
+		}
+		return resp.Request.URL.String(), data, nil
+	}
+	final, data, err := readPage(http.MethodGet, c.Link.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	action, values, protected := passwordForm(data)
+	if protected {
+		if c.password == "" {
+			return nil, access("password_required", "此分享需要密码，请填写分享密码")
+		}
+		base, _ := url.Parse(final)
+		target, err := base.Parse(action)
+		if err != nil || !sameOrigin(c.Link.URL, target.String()) {
+			return nil, errors.New("分享密码表单无效")
+		}
+		values.Set("txtPassword", c.password)
+		final, data, err = readPage(http.MethodPost, target.String(), strings.NewReader(values.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		if _, _, still := passwordForm(data); still {
+			return nil, access("password_invalid", "分享密码不正确，请重新填写")
+		}
+	}
+	u, err := url.Parse(final)
+	if err != nil {
+		return nil, errors.New("分享页面地址无效")
+	}
+	root := u.Query().Get("id")
+	layout := strings.Index(u.Path, "/_layouts/")
+	if root == "" || layout < 0 {
+		return nil, access("unsupported", "分享页面未返回文件夹位置，链接可能已失效或需要登录")
+	}
+	s := &session{http: &h, page: final, site: u.Scheme + "://" + u.Host + u.Path[:layout], root: root, created: time.Now()}
+	re := regexp.MustCompile(`(?:var\s+)?_spPageContextInfo\s*=\s*`)
+	if loc := re.FindIndex(data); loc != nil {
+		var info struct {
+			ListURL string `json:"listUrl"`
+		}
+		if json.NewDecoder(bytes.NewReader(data[loc[1]:])).Decode(&info) == nil {
+			s.list = info.ListURL
+		}
+	}
+	if s.list == "" {
+		pos := strings.Index(root, "/Documents")
+		if pos < 0 {
+			return nil, errors.New("无法识别分享的文档库位置")
+		}
+		s.list = root[:pos] + "/Documents"
+	}
+	if !strings.HasPrefix(root, strings.TrimRight(s.list, "/")+"/") && root != s.list {
+		return nil, errors.New("分享目录不在返回的文档库内")
+	}
+	return s, nil
+}
+
+func passwordForm(data []byte) (string, url.Values, bool) {
+	doc, err := html.Parse(bytes.NewReader(data))
+	if err != nil {
+		return "", nil, false
+	}
+	values := url.Values{}
+	action := ""
+	protected := false
+	attr := func(n *html.Node, key string) string {
+		for _, a := range n.Attr {
+			if a.Key == key {
+				return a.Val
+			}
+		}
+		return ""
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "form" && attr(n, "id") == "inputForm" {
+			action = attr(n, "action")
+		}
+		if n.Type == html.ElementNode && n.Data == "input" {
+			name := attr(n, "name")
+			if name == "" {
+				name = attr(n, "id")
+			}
+			if name == "txtPassword" {
+				protected = true
+			}
+			if name != "" && attr(n, "type") == "hidden" {
+				values.Set(name, attr(n, "value"))
+			}
+		}
+		for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	walk(doc)
+	return action, values, protected
+}
+
+func statusError(status int) error {
+	switch status {
+	case 401, 403:
+		return access("expired", "分享授权已失效或没有访问权限")
+	case 404, 410:
+		return access("missing", "分享链接已失效或项目已删除")
+	case 429:
+		return access("throttled", "OneDrive 请求过于频繁，请稍后重试")
+	default:
+		return fmt.Errorf("OneDrive 返回 HTTP %d", status)
+	}
+}
+func waitRetry(ctx context.Context, value string, attempt int) error {
+	d := time.Duration(1<<attempt) * time.Second
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		d = time.Duration(seconds) * time.Second
+	} else if t, err := http.ParseTime(value); err == nil {
+		d = max(time.Duration(0), time.Until(t))
+	}
+	// Do not busy-loop or retry earlier than a large server-mandated delay.
+	if d > 2*time.Minute {
+		return access("throttled", "OneDrive 要求较长等待，请稍后重试")
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// requestJSON rebuilds a request after session expiry. No cookies or URLs are logged.
+func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, any), out any) error {
+	refreshed := false
+	for attempt := 0; attempt < 4; attempt++ {
+		s, err := c.getSession(ctx)
+		if err != nil {
+			return err
+		}
+		raw, body := build(s)
+		if !sameOrigin(c.Link.URL, raw) {
+			return errors.New("分享返回了无效的元数据地址")
+		}
+		method := http.MethodGet
+		var data []byte
+		if body != nil {
+			method = http.MethodPost
+			data, err = json.Marshal(body)
+			if err != nil {
+				return err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, raw, bytes.NewReader(data))
+		if err != nil {
+			return errors.New("元数据请求地址无效")
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Referer", s.page)
+		req.Header.Set("Accept", "application/json;odata.metadata=minimal")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json;odata=verbose")
+		}
+		resp, err := s.http.Do(req)
+		if err != nil {
+			var ae *accessError
+			if errors.As(err, &ae) {
+				if !refreshed {
+					c.expire(s)
+					refreshed = true
+					continue
+				}
+				return ae
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt < 3 {
+				if err = waitRetry(ctx, "", attempt); err != nil {
+					return err
+				}
+				continue
+			}
+			return errors.New("元数据请求中断，请检查网络或代理")
+		}
+		status := resp.StatusCode
+		if status == 401 || status == 403 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+			resp.Body.Close()
+			if !refreshed {
+				c.expire(s)
+				refreshed = true
+				continue
+			}
+			return access("expired", "分享授权已失效或返回了登录页面")
+		}
+		if status == 429 || status == 503 || status == 502 || status == 504 {
+			retry := resp.Header.Get("Retry-After")
+			resp.Body.Close()
+			if attempt < 3 {
+				if err = waitRetry(ctx, retry, attempt); err != nil {
+					return err
+				}
+				continue
+			}
+			return statusError(status)
+		}
+		if status < 200 || status >= 300 {
+			resp.Body.Close()
+			return statusError(status)
+		}
+		rawJSON, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return errors.New("目录数据传输中断")
+		}
+		if len(rawJSON) > maxJSON {
+			return errors.New("单页目录响应超过大小限制")
+		}
+		if err = json.Unmarshal(rawJSON, out); err != nil {
+			return errors.New("OneDrive 返回的目录数据无法解析")
+		}
+		return nil
+	}
+	return errors.New("OneDrive 请求重试次数已用尽")
+}

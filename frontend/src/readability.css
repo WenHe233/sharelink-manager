@@ -1,0 +1,92 @@
+.file-name-button strong {
+  font-size: 12px;
+}
+.app-shell {
+  height: 100vh;
+  overflow: hidden;
+}
+.workspace {
+  height: 100vh;
+  min-height: 0;
+}
+.topbar,
+.workspace-footer {
+  flex-shrink: 0;
+}
+.main-content {
+  min-height: 0;
+  overflow-y: auto;
+}
+.table-scroll {
+  max-height: max(240px, calc(100vh - 590px));
+  min-height: 240px;
+}
+.file-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.section-heading p,
+.search-field input,
+.type-tabs button,
+.heading-actions button,
+.welcome > p {
+  font-size: 12px;
+}
+.stat-label,
+.nav-label,
+.panel-title h2 {
+  font-size: 12px;
+}
+.file-table th {
+  font-size: 11px;
+}
+.nav-label {
+  letter-spacing: 0.4px;
+}
+.source-pill {
+  max-width: 100%;
+}
+.type-tabs {
+  gap: 20px;
+}
+.sidebar-footer {
+  font-size: 12px;
+}
+.help-steps p,
+.help-note p {
+  font-size: 12px;
+}
+.dark .stat-label,
+.dark .stat-note,
+.dark .file-name-button > span,
+.dark .number-cell,
+.dark .source-pill,
+.dark .table-footer,
+.dark .view-hint,
+.dark .file-table th,
+.dark .under-panel-note,
+.dark .workspace-footer,
+.dark .source-link,
+.dark .source-scan-note,
+.dark .download-meta,
+.dark .download-path,
+.dark .field-note,
+.dark .setting-row p,
+.dark .activity-item time {
+  color: var(--muted-foreground);
+}
+@media (max-height: 880px) {
+  .welcome {
+    min-height: 300px;
+    padding-top: 8px;
+    padding-bottom: 20px;
+  }
+  .welcome-visual {
+    height: 110px;
+    margin-bottom: 3px;
+  }
+  .welcome-steps {
+    margin-top: 18px;
+  }
+}

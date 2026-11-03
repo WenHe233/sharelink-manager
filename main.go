@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/windows"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"github.com/WenHe233/sharelink-manager/internal/library"
+)
+
+//go:embed all:frontend/dist
+var assets embed.FS
+
+func main() {
+	serve := flag.Bool("serve", false, "Run the local development/test UI in a browser")
+	dataDir := flag.String("data-dir", "", "Use an isolated data directory")
+	port := flag.Int("port", 34115, "Loopback port for --serve")
+	flag.Parse()
+	instanceID := "722d5a12-0aff-4cc9-82ad-b1d9253cac67"
+	if *dataDir != "" {
+		absolute, err := filepath.Abs(*dataDir)
+		if err != nil {
+			showStartupError(err)
+			return
+		}
+		*dataDir = absolute
+		sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(absolute))))
+		instanceID = fmt.Sprintf("sharelink-manager-%x", sum[:12])
+	}
+	if *dataDir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+		*dataDir = filepath.Join(base, "sharelink-manager")
+	}
+	app := &App{ready: make(chan struct{})}
+	if *serve {
+		service, err := library.NewService(*dataDir)
+		if err != nil {
+			showStartupError(err)
+			return
+		}
+		app.service = service
+		close(app.ready)
+		defer service.Close()
+		if err := serveLocal(app, *port); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Print(err)
+		}
+		return
+	}
+	defer func() {
+		if app.service != nil {
+			app.service.Close()
+		}
+	}()
+	err := wails.Run(&options.App{
+		Title: "sharelink-manager", Width: 1320, Height: 880, MinWidth: 1000, MinHeight: 680,
+		BackgroundColour: options.NewRGB(250, 250, 248),
+		AssetServer:      &assetserver.Options{Assets: assets},
+		OnStartup: func(ctx context.Context) {
+			app.ctx = ctx
+			// Wails has acquired its single-instance lock before starting the database.
+			// A second launch must not reset the first instance's active transfers.
+			service, err := library.NewService(*dataDir)
+			if err != nil {
+				showStartupError(err)
+				runtime.Quit(ctx)
+				return
+			}
+			app.service = service
+			close(app.ready)
+		},
+		Bind: []interface{}{app},
+		OnDomReady: func(ctx context.Context) {
+			if app.service != nil {
+				settings, err := app.service.GetSettings()
+				if err == nil {
+					_ = app.SetWindowTheme(settings.Theme)
+				}
+			}
+		},
+		EnableDefaultContextMenu: true,
+		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: instanceID, OnSecondInstanceLaunch: func(options.SecondInstanceData) {
+			if app.ctx != nil {
+				runtime.WindowUnminimise(app.ctx)
+				runtime.WindowShow(app.ctx)
+			}
+		}},
+		Windows: &windows.Options{WebviewUserDataPath: filepath.Join(*dataDir, "webview"), Theme: windows.SystemDefault, CustomTheme: &windows.ThemeSettings{
+			LightModeTitleBar: windows.RGB(250, 250, 248), LightModeTitleBarInactive: windows.RGB(250, 250, 248), LightModeTitleText: windows.RGB(35, 37, 32), LightModeTitleTextInactive: windows.RGB(100, 108, 95), LightModeBorder: windows.RGB(228, 230, 223), LightModeBorderInactive: windows.RGB(228, 230, 223),
+			DarkModeTitleBar: windows.RGB(29, 36, 31), DarkModeTitleBarInactive: windows.RGB(29, 36, 31), DarkModeTitleText: windows.RGB(225, 231, 223), DarkModeTitleTextInactive: windows.RGB(153, 163, 150), DarkModeBorder: windows.RGB(53, 64, 54), DarkModeBorderInactive: windows.RGB(53, 64, 54),
+		}},
+	})
+	if err != nil {
+		showStartupError(err)
+	}
+}
+
+func serveLocal(app *App, port int) error {
+	root, err := fs.Sub(assets, "frontend/dist")
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", http.FileServer(http.FS(root)))
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Host != fmt.Sprintf("127.0.0.1:%d", port) || r.Header.Get("X-Shelf-Client") != "desktop-test" {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		if r.Method != "POST" {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		var args []json.RawMessage
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&args); err != nil {
+			http.Error(w, "Invalid JSON", 400)
+			return
+		}
+		result, callErr := app.dispatch(strings.TrimPrefix(r.URL.Path, "/api/"), args)
+		if callErr != nil {
+			w.WriteHeader(400)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": callErr.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(result)
+	})
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	go func() { <-ctx.Done(); _ = server.Close() }()
+	fmt.Printf("sharelink-manager: http://%s\n", listener.Addr())
+	return server.Serve(listener)
+}
