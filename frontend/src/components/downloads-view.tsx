@@ -229,6 +229,13 @@ export function DownloadsView({
                       <Chevron />
                       {d.path}
                     </p>
+                    <p
+                      className="download-local-path"
+                      title={`${d.directory}\\${d.relativePath}`}
+                    >
+                      保存到：{d.directory.replace(/[\\/]+$/, "")}\
+                      {d.relativePath}
+                    </p>
                     <div
                       className={`progress-track ${d.status === "failed" ? "progress-error" : ""} ${d.status === "paused" ? "progress-paused" : ""}`}
                       role="progressbar"

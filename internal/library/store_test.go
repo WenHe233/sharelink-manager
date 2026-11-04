@@ -163,6 +163,7 @@ func TestRestartPausesTasksAndKeepsSettings(t *testing.T) {
 	}
 	defer s.Close()
 	actual, _ := s.Settings()
+	settings.PathTemplate = DefaultPathTemplate
 	if actual != settings {
 		t.Fatalf("settings changed: %+v", actual)
 	}

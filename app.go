@@ -87,7 +87,13 @@ func (a *App) IgnoreSourceError(id string, ignore bool) error {
 	return a.service.IgnoreSourceError(id, ignore)
 }
 func (a *App) SaveWatch(w library.Watch) (library.Watch, error) { return a.service.SaveWatch(w) }
-func (a *App) WatchAction(id, action string) error              { return a.service.WatchAction(id, action) }
+func (a *App) PreviewWatch(w library.Watch) (library.WatchPreview, error) {
+	return a.service.PreviewWatch(w)
+}
+func (a *App) PreviewDownloadPath(template string, entryID int64, watchName string) (string, error) {
+	return a.service.PreviewDownloadPath(template, entryID, watchName)
+}
+func (a *App) WatchAction(id, action string) error { return a.service.WatchAction(id, action) }
 func (a *App) ListDirectories(sourceID, parentID string) ([]library.Directory, error) {
 	return a.service.ListDirectories(sourceID, parentID)
 }
@@ -302,10 +308,22 @@ func (a *App) dispatch(method string, args []json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return nil, a.IgnoreSourceError(id, ignore)
-	case "SaveWatch":
+	case "PreviewDownloadPath":
+		var template, watchName string
+		var entryID int64
+		for i, target := range []any{&template, &entryID, &watchName} {
+			if err := read(i, target); err != nil {
+				return nil, err
+			}
+		}
+		return a.PreviewDownloadPath(template, entryID, watchName)
+	case "SaveWatch", "PreviewWatch":
 		var w library.Watch
 		if err := read(0, &w); err != nil {
 			return nil, err
+		}
+		if method == "PreviewWatch" {
+			return a.PreviewWatch(w)
 		}
 		return a.SaveWatch(w)
 	case "WatchAction":

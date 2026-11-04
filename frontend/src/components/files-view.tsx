@@ -35,6 +35,7 @@ import {
 } from "@/components/common";
 import { WatchDialog, type WatchTarget } from "@/components/watch-dialog";
 import { WatchList } from "@/components/watch-list";
+import { PathPreview } from "@/components/path-template-field";
 import { SourceIssueDialog } from "@/components/source-issue-dialog";
 import {
   call,
@@ -955,6 +956,11 @@ export function FilesView({
                 <strong>{snapshot.settings.downloadDir}</strong>
               </div>
             </div>
+            <PathPreview
+              template={snapshot.settings.pathTemplate}
+              directory={snapshot.settings.downloadDir}
+              entryId={queue[0]?.id}
+            />
             <div className="dialog-footer justify-end">
               <Button
                 variant="outline"

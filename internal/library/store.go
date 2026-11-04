@@ -91,6 +91,10 @@ CREATE TABLE IF NOT EXISTS watch_seen (
 		db.Close()
 		return nil, err
 	}
+	if err = migrateDownloadRules(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	_, err = db.Exec(`UPDATE sources SET status=CASE WHEN last_scan>0 THEN 'ready' ELSE 'pending' END WHERE status='scanning'; UPDATE downloads SET status='paused',error='上次退出时任务尚未完成，点击继续恢复' WHERE status IN ('queued','downloading','verifying')`)
 	if err != nil {
 		db.Close()
@@ -111,13 +115,14 @@ func (s *Store) Settings() (Settings, error) {
 	err := s.DB.QueryRow("SELECT value FROM settings WHERE id=1").Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		home, _ := os.UserHomeDir()
-		return Settings{DownloadDir: filepath.Join(home, "Downloads", "sharelink-manager"), ScanHours: 6, Concurrent: 2, ScanOnStartup: true, Theme: "system"}, nil
+		return Settings{DownloadDir: filepath.Join(home, "Downloads", "sharelink-manager"), PathTemplate: DefaultPathTemplate, ScanHours: 6, Concurrent: 2, ScanOnStartup: true, Theme: "system"}, nil
 	}
 	if err != nil {
 		return Settings{}, err
 	}
 	var settings Settings
 	err = json.Unmarshal([]byte(raw), &settings)
+	settings.PathTemplate = normalizePathTemplate(settings.PathTemplate)
 	if settings.Theme == "" {
 		settings.Theme = "system"
 	}

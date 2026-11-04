@@ -81,7 +81,7 @@ export function WatchList({
                 <div className="watch-details">
                   <div>
                     <h3 title={w.path}>
-                      {w.sourceName}
+                      {w.name || w.sourceName}
                       <span> / {w.path === "/" ? "整个来源" : w.path}</span>
                     </h3>
                     <Badge
@@ -99,6 +99,15 @@ export function WatchList({
                     </Badge>
                   </div>
                   <p title={w.downloadDir}>{w.downloadDir}</p>
+                  {w.name && <p>来源：{w.sourceName}</p>}
+                  <p title={w.pattern}>
+                    {w.pattern
+                      ? `${w.useRegex ? "正则" : "关键词"}匹配${w.matchTarget === "path" ? "路径" : "文件名"}：${w.pattern.replace(/\n/g, "；")}`
+                      : "下载全部新增或更新文件"}
+                  </p>
+                  <p title={w.pathTemplate || snapshot.settings.pathTemplate}>
+                    路径：{w.pathTemplate || "跟随全局设置"}
+                  </p>
                   <div className="watch-meta">
                     <span>
                       {w.intervalMinutes < 60

@@ -56,8 +56,10 @@ UPDATE downloads SET version=key,source_url=coalesce((SELECT url FROM sources WH
 			return err
 		}
 	}
-	if _, err = tx.Exec("PRAGMA user_version=4"); err != nil {
-		return err
+	if version < 4 {
+		if _, err = tx.Exec("PRAGMA user_version=4"); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

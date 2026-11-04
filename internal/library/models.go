@@ -70,6 +70,7 @@ type Activity struct {
 
 type Settings struct {
 	DownloadDir   string `json:"downloadDir"`
+	PathTemplate  string `json:"pathTemplate"`
 	ScanHours     int    `json:"scanHours"`
 	Concurrent    int    `json:"concurrent"`
 	ScanOnStartup bool   `json:"scanOnStartup"`
@@ -125,6 +126,11 @@ type Snapshot struct {
 }
 
 type Watch struct {
+	Name            string `json:"name"`
+	Pattern         string `json:"pattern"`
+	UseRegex        bool   `json:"useRegex"`
+	MatchTarget     string `json:"matchTarget"`
+	PathTemplate    string `json:"pathTemplate"`
 	ID              string `json:"id"`
 	SourceID        string `json:"sourceId"`
 	SourceName      string `json:"sourceName"`
@@ -140,6 +146,12 @@ type Watch struct {
 	LastAdded       int    `json:"lastAdded"`
 	TotalAdded      int    `json:"totalAdded"`
 	Error           string `json:"error"`
+}
+
+type WatchPreview struct {
+	Total   int     `json:"total"`
+	Matched int     `json:"matched"`
+	Samples []Entry `json:"samples"`
 }
 
 type Directory struct {

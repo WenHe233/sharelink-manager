@@ -12,11 +12,11 @@ import (
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
 )
 
-const watchColumns = `w.id,w.source_id,s.name,w.node_id,w.path,w.download_dir,w.interval_minutes,w.enabled,w.include_existing,w.initialized,w.last_check,w.last_attempt,w.last_added,w.total_added,w.error`
+const watchColumns = `w.id,w.source_id,s.name,w.node_id,w.path,w.download_dir,w.interval_minutes,w.enabled,w.include_existing,w.initialized,w.last_check,w.last_attempt,w.last_added,w.total_added,w.error,w.name,w.pattern,w.use_regex,w.match_target,w.path_template`
 
 func scanWatch(row scanner) (Watch, error) {
 	var w Watch
-	err := row.Scan(&w.ID, &w.SourceID, &w.SourceName, &w.NodeID, &w.Path, &w.DownloadDir, &w.IntervalMinutes, &w.Enabled, &w.IncludeExisting, &w.Initialized, &w.LastCheck, &w.LastAttempt, &w.LastAdded, &w.TotalAdded, &w.Error)
+	err := row.Scan(&w.ID, &w.SourceID, &w.SourceName, &w.NodeID, &w.Path, &w.DownloadDir, &w.IntervalMinutes, &w.Enabled, &w.IncludeExisting, &w.Initialized, &w.LastCheck, &w.LastAttempt, &w.LastAdded, &w.TotalAdded, &w.Error, &w.Name, &w.Pattern, &w.UseRegex, &w.MatchTarget, &w.PathTemplate)
 	return w, err
 }
 
@@ -75,6 +75,24 @@ func (s *Service) SaveWatch(w Watch) (Watch, error) {
 }
 
 func (s *Service) saveWatchLocked(w Watch) (Watch, error) {
+	w.Name = strings.TrimSpace(w.Name)
+	if len([]rune(w.Name)) > 120 {
+		return Watch{}, errors.New("监控名称不能超过 120 个字符")
+	}
+	w.Pattern = strings.TrimSpace(w.Pattern)
+	if w.MatchTarget == "" {
+		w.MatchTarget = "name"
+	}
+	if _, err := watchMatcher(w); err != nil {
+		return Watch{}, err
+	}
+	w.PathTemplate = strings.TrimSpace(w.PathTemplate)
+	if w.PathTemplate != "" {
+		w.PathTemplate = normalizePathTemplate(w.PathTemplate)
+		if err := validatePathTemplate(w.PathTemplate); err != nil {
+			return Watch{}, err
+		}
+	}
 	source, err := s.store.Source(w.SourceID)
 	if err != nil {
 		return Watch{}, errors.New("分享来源不存在")
@@ -124,19 +142,19 @@ func (s *Service) saveWatchLocked(w Watch) (Watch, error) {
 	}
 	if w.ID == "" {
 		w.ID = newID()
-		_, err = s.store.DB.Exec("INSERT INTO watches(id,source_id,node_id,path,download_dir,interval_minutes,enabled,include_existing) VALUES(?,?,?,?,?,?,?,?)", w.ID, w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting)
+		_, err = s.store.DB.Exec("INSERT INTO watches(id,source_id,node_id,path,download_dir,interval_minutes,enabled,include_existing,name,pattern,use_regex,match_target,path_template) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", w.ID, w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting, w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate)
 	} else {
 		old, readErr := s.store.Watch(w.ID)
 		if readErr != nil {
 			return Watch{}, errors.New("监控规则不存在")
 		}
-		reset := old.SourceID != w.SourceID || old.NodeID != w.NodeID
+		reset := old.SourceID != w.SourceID || old.NodeID != w.NodeID || old.Pattern != w.Pattern || old.UseRegex != w.UseRegex || old.MatchTarget != w.MatchTarget
 		tx, beginErr := s.store.DB.Begin()
 		if beginErr != nil {
 			return Watch{}, beginErr
 		}
 		defer tx.Rollback()
-		_, err = tx.Exec("UPDATE watches SET source_id=?,node_id=?,path=?,download_dir=?,interval_minutes=?,enabled=?,include_existing=?,error='' WHERE id=?", w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting, w.ID)
+		_, err = tx.Exec("UPDATE watches SET source_id=?,node_id=?,path=?,download_dir=?,interval_minutes=?,enabled=?,include_existing=?,name=?,pattern=?,use_regex=?,match_target=?,path_template=?,error='' WHERE id=?", w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting, w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate, w.ID)
 		if err == nil && reset {
 			_, err = tx.Exec("DELETE FROM watch_seen WHERE watch_id=?", w.ID)
 			if err == nil {
@@ -213,6 +231,11 @@ func (s *Service) processWatchesLocked(sourceID string, folder cloud.Folder) {
 }
 
 func (s *Service) processWatchLocked(w Watch, path string, fresh map[string]cloud.Node) error {
+	match, err := watchMatcher(w)
+	if err != nil {
+		return err
+	}
+	w.Path = path
 	files, err := s.store.watchedFiles(w)
 	if err != nil {
 		return err
@@ -248,11 +271,11 @@ func (s *Service) processWatchLocked(w Watch, path string, fresh map[string]clou
 		}
 		readable = append(readable, file)
 		previous, exists := seen[file.NodeID]
-		if (w.Initialized || w.IncludeExisting) && (!exists || previous.version != file.Version || previous.size != file.Size) {
+		if match(file) && (w.Initialized || w.IncludeExisting) && (!exists || previous.version != file.Version || previous.size != file.Size) {
 			ids = append(ids, file.ID)
 		}
 	}
-	result, err := s.queueLocked(ids, w.DownloadDir, func(tx *sql.Tx, r QueueResult) error {
+	result, err := s.queueLocked(ids, &w, func(tx *sql.Tx, r QueueResult) error {
 		stmt, err := tx.Prepare("INSERT INTO watch_seen(watch_id,node_id,key,size,version) VALUES(?,?,?,?,?) ON CONFLICT(watch_id,node_id) DO UPDATE SET key=excluded.key,size=excluded.size,version=excluded.version")
 		if err != nil {
 			return err

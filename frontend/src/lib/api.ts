@@ -56,6 +56,7 @@ export interface Download {
 }
 export interface Settings {
   downloadDir: string;
+  pathTemplate: string;
   scanHours: number;
   concurrent: number;
   scanOnStartup: boolean;
@@ -88,6 +89,11 @@ export interface Snapshot {
   watches: Watch[];
 }
 export interface Watch {
+  name: string;
+  pattern: string;
+  useRegex: boolean;
+  matchTarget: "name" | "path";
+  pathTemplate: string;
   id: string;
   sourceId: string;
   sourceName: string;
@@ -103,6 +109,11 @@ export interface Watch {
   lastAdded: number;
   totalAdded: number;
   error: string;
+}
+export interface WatchPreview {
+  total: number;
+  matched: number;
+  samples: Entry[];
 }
 export interface Directory {
   id: string;
@@ -177,6 +188,8 @@ export async function call<T = void>(
         "ListDirectories",
         "DirectoryPath",
         "GetLicenses",
+        "PreviewWatch",
+        "PreviewDownloadPath",
       ].includes(name)
     )
       return task;

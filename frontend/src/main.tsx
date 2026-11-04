@@ -6,6 +6,7 @@ import "./styles.css";
 import "./readability.css";
 import "./v11.css";
 import "./v12.css";
+import "./download-rules.css";
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },

@@ -310,7 +310,7 @@ func (s *Service) IgnoreSourceError(id string, ignore bool) error {
 }
 
 func (s *Service) Snapshot() (Snapshot, error) {
-	result := Snapshot{DataDir: s.store.Dir, Version: "1.0.0"}
+	result := Snapshot{DataDir: s.store.Dir, Version: "1.1.0"}
 	var err error
 	if result.Sources, err = s.store.Sources(); err != nil {
 		return result, err
@@ -341,10 +341,15 @@ func (s *Service) Snapshot() (Snapshot, error) {
 }
 
 func (s *Service) SaveSettings(settings Settings) error {
+	settings.PathTemplate = normalizePathTemplate(settings.PathTemplate)
+	if err := validatePathTemplate(settings.PathTemplate); err != nil {
+		return err
+	}
 	settings.DownloadDir = strings.TrimSpace(settings.DownloadDir)
 	if !filepath.IsAbs(settings.DownloadDir) {
 		return errors.New("请选择完整的下载目录路径")
 	}
+	settings.DownloadDir = filepath.Clean(settings.DownloadDir)
 	if settings.Concurrent < 1 || settings.Concurrent > 4 {
 		return errors.New("同时下载数必须为 1 至 4")
 	}

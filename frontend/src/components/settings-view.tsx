@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Empty, SectionHeading } from "@/components/common";
 import { call, type Settings, type Snapshot } from "@/lib/api";
 import { date, errorText } from "@/lib/utils";
+import { PathTemplateField } from "@/components/path-template-field";
 
 export function SettingsView({
   snapshot,
@@ -33,6 +34,7 @@ export function SettingsView({
   const [form, setForm] = useState<Settings>({ ...snapshot.settings });
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [pathValid, setPathValid] = useState(false);
   const dirty = JSON.stringify(form) !== JSON.stringify(snapshot.settings);
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -42,6 +44,8 @@ export function SettingsView({
     setSaving(true);
     try {
       await call("SaveSettings", form);
+      const savedSnapshot = await call<Snapshot>("GetSnapshot");
+      setForm({ ...savedSnapshot.settings });
       await refresh();
       setSaved(true);
       toast.success("设置已保存");
@@ -77,7 +81,10 @@ export function SettingsView({
   return (
     <>
       <SectionHeading title="偏好设置">
-        <Button disabled={saving || !dirty} onClick={() => void save()}>
+        <Button
+          disabled={saving || !dirty || !pathValid}
+          onClick={() => void save()}
+        >
           {saving ? (
             <Loader2 className="animate-spin" />
           ) : saved ? (
@@ -111,6 +118,13 @@ export function SettingsView({
                 </Button>
               </div>
             </div>
+            <PathTemplateField
+              id="download-template"
+              value={form.pathTemplate}
+              onChange={(value) => update("pathTemplate", value)}
+              directory={form.downloadDir}
+              onValid={setPathValid}
+            />
             <div className="setting-row">
               <div>
                 <label htmlFor="concurrent">同时下载数</label>

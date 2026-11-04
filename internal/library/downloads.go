@@ -81,18 +81,26 @@ func (s *Service) Queue(ids []int64) (QueueResult, error) {
 	if len(ids) == 0 {
 		return QueueResult{}, errors.New("请先选择文件或文件夹")
 	}
-	return s.queueLocked(ids, "", nil)
+	return s.queueLocked(ids, nil, nil)
 }
 
-func (s *Service) queueLocked(ids []int64, directory string, finalize func(*sql.Tx, QueueResult) error) (QueueResult, error) {
+func (s *Service) queueLocked(ids []int64, watch *Watch, finalize func(*sql.Tx, QueueResult) error) (QueueResult, error) {
 	result := QueueResult{}
 	settings, err := s.store.Settings()
 	if err != nil {
 		return result, err
 	}
-	if directory != "" {
-		settings.DownloadDir = directory
+	if watch != nil {
+		settings.DownloadDir = watch.DownloadDir
+		if watch.PathTemplate != "" {
+			settings.PathTemplate = watch.PathTemplate
+		}
 	}
+	settings.PathTemplate = normalizePathTemplate(settings.PathTemplate)
+	if err = validatePathTemplate(settings.PathTemplate); err != nil {
+		return result, err
+	}
+	settings.DownloadDir = filepath.Clean(settings.DownloadDir)
 	if !filepath.IsAbs(settings.DownloadDir) {
 		return result, errors.New("请先设置下载目录")
 	}
@@ -133,9 +141,18 @@ func (s *Service) queueLocked(ids []int64, directory string, finalize func(*sql.
 		return result, err
 	}
 	defer tx.Rollback()
+	now := time.Now()
 	for _, e := range files {
+		parents, pathErr := downloadParents(tx, e)
+		if pathErr != nil {
+			return result, pathErr
+		}
+		target, pathErr := renderDownloadPath(settings.PathTemplate, e, parents, watch, now)
+		if pathErr != nil {
+			return result, pathErr
+		}
 		var duplicate int
-		err = tx.QueryRow("SELECT count(*) FROM downloads WHERE source_id=? AND node_id=? AND version=? AND size=? AND directory=? COLLATE NOCASE AND status NOT IN ('canceled')", e.SourceID, e.NodeID, e.Version, e.Size, settings.DownloadDir).Scan(&duplicate)
+		err = tx.QueryRow("SELECT count(*) FROM downloads WHERE source_id=? AND node_id=? AND version=? AND size=? AND directory=? COLLATE NOCASE AND (target_path=? COLLATE NOCASE OR (target_path='' AND ?)) AND status NOT IN ('canceled')", e.SourceID, e.NodeID, e.Version, e.Size, settings.DownloadDir, target, settings.PathTemplate == DefaultPathTemplate).Scan(&duplicate)
 		if err != nil {
 			return result, err
 		}
@@ -148,54 +165,10 @@ func (s *Service) queueLocked(ids []int64, directory string, finalize func(*sql.
 		if err = tx.QueryRow("SELECT id,url,password FROM sources WHERE id=?", e.SourceID).Scan(&folderID, &sourceURL, &password); err != nil {
 			return result, err
 		}
-		parts := []string{SafeName(e.SourceName) + " [" + e.SourceID + "]"}
-		// Resolve each parent from node IDs: a slash in a remote filename is not a local directory.
-		parents := []string{}
-		parent := e.ParentID
-		for depth := 0; depth < 256; depth++ {
-			var name, next string
-			err = tx.QueryRow("SELECT name,parent_id FROM entries WHERE source_id=? AND node_id=? AND directory=1", e.SourceID, parent).Scan(&name, &next)
-			if errors.Is(err, sql.ErrNoRows) {
-				break
-			}
-			if err != nil {
-				return result, err
-			}
-			component := SafeName(name)
-			// Keep original directory names unless two sibling names map to the
-			// same Windows filename (case, reserved characters or truncation).
-			siblings, queryErr := tx.Query("SELECT node_id,name FROM entries WHERE source_id=? AND parent_id=? AND directory=1", e.SourceID, next)
-			if queryErr != nil {
-				return result, queryErr
-			}
-			for siblings.Next() {
-				var siblingID, siblingName string
-				if queryErr = siblings.Scan(&siblingID, &siblingName); queryErr != nil {
-					break
-				}
-				if siblingID != parent && strings.EqualFold(SafeName(siblingName), component) {
-					component += " [" + parent + "]"
-					break
-				}
-			}
-			if queryErr == nil {
-				queryErr = siblings.Err()
-			}
-			siblings.Close()
-			if queryErr != nil {
-				return result, queryErr
-			}
-			parents = append(parents, component)
-			parent = next
-		}
-		for i := len(parents) - 1; i >= 0; i-- {
-			parts = append(parts, parents[i])
-		}
-		parts = append(parts, SafeName(e.Name))
-		relative := filepath.Join(parts...)
+		relative := target
 		for collision := 0; ; collision++ {
 			var reserved int
-			if err = tx.QueryRow("SELECT count(*) FROM downloads WHERE directory=? AND relative_path=? COLLATE NOCASE", settings.DownloadDir, relative).Scan(&reserved); err != nil {
+			if err = tx.QueryRow("SELECT count(*) FROM downloads WHERE directory=? COLLATE NOCASE AND relative_path=? COLLATE NOCASE", settings.DownloadDir, relative).Scan(&reserved); err != nil {
 				return result, err
 			}
 			_, statErr := root.Stat(relative)
@@ -205,17 +178,17 @@ func (s *Service) queueLocked(ids []int64, directory string, finalize func(*sql.
 			if statErr != nil && !os.IsNotExist(statErr) {
 				return result, statErr
 			}
-			ext := filepath.Ext(parts[len(parts)-1])
-			base := strings.TrimSuffix(parts[len(parts)-1], ext)
-			relative = filepath.Join(append(parts[:len(parts)-1], fmt.Sprintf("%s (%s-%d)%s", base, e.NodeID, collision+1, ext))...)
+			ext := filepath.Ext(target)
+			base := strings.TrimSuffix(filepath.Base(target), ext)
+			relative = filepath.Join(filepath.Dir(target), fmt.Sprintf("%s (%s-%d)%s", base, SafeName(e.NodeID), collision+1, ext))
 			if collision >= 1000 {
 				return result, errors.New("下载目录中存在过多同名文件")
 			}
 		}
 		id := newID()
-		now := time.Now().Unix()
+		created := now.Unix()
 		partial := filepath.Join(filepath.Dir(relative), ".sharelink-"+id+".part")
-		_, err = tx.Exec(`INSERT INTO downloads(`+downloadColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, e.SourceID, e.SourceName, e.NodeID, e.Name, e.Path, settings.DownloadDir, relative, partial, e.Size, 0, "queued", "", now, now, e.Key, folderID, e.Provider, sourceURL, password, e.Version, e.RemoteData, "")
+		_, err = tx.Exec(`INSERT INTO downloads(`+downloadColumns+`,target_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, e.SourceID, e.SourceName, e.NodeID, e.Name, e.Path, settings.DownloadDir, relative, partial, e.Size, 0, "queued", "", created, created, e.Key, folderID, e.Provider, sourceURL, password, e.Version, e.RemoteData, "", target)
 		if err != nil {
 			return result, err
 		}

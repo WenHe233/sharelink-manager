@@ -98,7 +98,7 @@ func TestServiceImportScanQueueDownloadAndFailureRecovery(t *testing.T) {
 	}
 	defer s.Close()
 	downloadDir := t.TempDir()
-	if err = s.SaveSettings(Settings{DownloadDir: downloadDir, ScanHours: 0, Concurrent: 2, Theme: "light"}); err != nil {
+	if err = s.SaveSettings(Settings{DownloadDir: downloadDir, PathTemplate: "{provider}/{source_name}/{share_path}/{stem}{ext}", ScanHours: 0, Concurrent: 2, Theme: "light"}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := s.Import("https://mega.nz/folder/abcdefgh#AAAAAAAAAAAAAAAAAAAAAA", "")
@@ -133,6 +133,9 @@ func TestServiceImportScanQueueDownloadAndFailureRecovery(t *testing.T) {
 	}
 	if !strings.Contains(jobs[0].RelativePath, "中文目录"+string(filepath.Separator)) {
 		t.Fatal("folder structure changed")
+	}
+	if filepath.ToSlash(jobs[0].RelativePath) != "MEGA/测试分享/中文目录/校验数据.bin" {
+		t.Fatal("completed transfer did not use the custom path", jobs[0].RelativePath)
 	}
 	scanFail.Store(true)
 	if err = s.Scan("abcdefgh"); err != nil {

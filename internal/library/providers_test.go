@@ -96,7 +96,7 @@ func TestProviderMigrationPreservesMEGAState(t *testing.T) {
 	defer re.Close()
 	var version int
 	_ = re.DB.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 4 {
+	if version != 5 {
 		t.Fatal(version)
 	}
 	saved, err := re.Source(source.ID)
