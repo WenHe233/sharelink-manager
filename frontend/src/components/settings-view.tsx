@@ -36,6 +36,18 @@ export function SettingsView({
   const [saved, setSaved] = useState(false);
   const [pathValid, setPathValid] = useState(false);
   const dirty = JSON.stringify(form) !== JSON.stringify(snapshot.settings);
+  const transferValid =
+    Number.isSafeInteger(form.downloadLimitKiBps) &&
+    form.downloadLimitKiBps >= 0 &&
+    Number.isInteger(form.retryLimit) &&
+    form.retryLimit >= 1 &&
+    form.retryLimit <= 20;
+  useEffect(() => {
+    setForm((previous) => ({
+      ...previous,
+      closeBehavior: snapshot.settings.closeBehavior,
+    }));
+  }, [snapshot.settings.closeBehavior]);
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
     setSaved(false);
@@ -82,7 +94,7 @@ export function SettingsView({
     <>
       <SectionHeading title="偏好设置">
         <Button
-          disabled={saving || !dirty || !pathValid}
+          disabled={saving || !dirty || !pathValid || !transferValid}
           onClick={() => void save()}
         >
           {saving ? (
@@ -141,7 +153,111 @@ export function SettingsView({
                 }))}
               />
             </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="download-limit">总下载限速</label>
+                <p>所有下载共享，0 表示不限速，保存后立即生效。</p>
+              </div>
+              <div className="number-setting">
+                <input
+                  id="download-limit"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={form.downloadLimitKiBps}
+                  onChange={(e) =>
+                    update("downloadLimitKiBps", Number(e.target.value))
+                  }
+                />
+                <span>KiB/s</span>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="auto-retry">临时故障自动重试</label>
+                <p>网络中断、限流或配额不足时等待后重试。</p>
+              </div>
+              <input
+                id="auto-retry"
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={form.autoRetry}
+                onChange={(e) => update("autoRetry", e.target.checked)}
+              />
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="retry-limit">最多自动重试次数</label>
+                <p>逐步延长等待；达到上限后可手动重试。</p>
+              </div>
+              <div className="number-setting">
+                <input
+                  id="retry-limit"
+                  className="input"
+                  type="number"
+                  min="1"
+                  max="20"
+                  step="1"
+                  value={form.retryLimit}
+                  disabled={!form.autoRetry}
+                  onChange={(e) => update("retryLimit", Number(e.target.value))}
+                />
+                <span>次</span>
+              </div>
+            </div>
+            {!transferValid && (
+              <p className="inline-error settings-validation" role="alert">
+                限速需为非负整数，重试次数需为 1 至 20。
+              </p>
+            )}
+            <div className="setting-row">
+              <div>
+                <label htmlFor="resume-startup">启动时恢复未完成下载</label>
+                <p>仅恢复退出前的任务；手动暂停或取消的任务保持原状态。</p>
+              </div>
+              <input
+                id="resume-startup"
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={form.resumeOnStartup}
+                onChange={(e) => update("resumeOnStartup", e.target.checked)}
+              />
+            </div>
           </section>
+          {snapshot.desktop.available && (
+            <section className="settings-card">
+              <div className="settings-card-title">
+                <Laptop size={19} />
+                <h2>后台运行</h2>
+              </div>
+              <div className="setting-row">
+                <div>
+                  <label htmlFor="close-behavior">关闭窗口时</label>
+                  <p>后台运行时，扫描和下载会继续；从托盘菜单退出。</p>
+                </div>
+                <Select
+                  id="close-behavior"
+                  label="关闭窗口时"
+                  value={form.closeBehavior}
+                  onValueChange={(v) =>
+                    update("closeBehavior", v as Settings["closeBehavior"])
+                  }
+                  options={[
+                    { value: "ask", label: "询问我" },
+                    {
+                      value: "tray",
+                      label: "收起到托盘",
+                      disabled: !snapshot.desktop.trayAvailable,
+                    },
+                    { value: "exit", label: "退出程序" },
+                  ]}
+                />
+              </div>
+            </section>
+          )}
           <section className="settings-card">
             <div className="settings-card-title">
               <CalendarClock size={19} />

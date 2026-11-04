@@ -125,3 +125,24 @@
 .settings-main {
   min-width: 0;
 }
+.number-setting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.number-setting .input {
+  width: 100px;
+}
+.retry-note {
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--muted-foreground);
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.settings-validation {
+  margin: 0 0 18px;
+}

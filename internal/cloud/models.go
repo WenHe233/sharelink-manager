@@ -52,5 +52,5 @@ type Link struct{ ID, URL, Provider string }
 type Progress func(done int64, verifying bool)
 type Provider interface {
 	Scan(context.Context) (Folder, error)
-	Download(context.Context, Node, *os.Root, string, Progress) (string, error)
+	Download(context.Context, Node, *os.Root, string, Progress, ...DownloadOptions) (string, error)
 }

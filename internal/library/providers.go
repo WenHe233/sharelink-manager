@@ -30,8 +30,8 @@ type megaProvider struct {
 func (p *megaProvider) Scan(ctx context.Context) (cloud.Folder, error) {
 	return p.client.Scan(ctx, p.link)
 }
-func (p *megaProvider) Download(ctx context.Context, n cloud.Node, root *os.Root, partial string, progress cloud.Progress) (string, error) {
-	err := p.client.Download(ctx, p.link.ID, n, root, partial, mega.Progress(progress))
+func (p *megaProvider) Download(ctx context.Context, n cloud.Node, root *os.Root, partial string, progress cloud.Progress, options ...cloud.DownloadOptions) (string, error) {
+	err := p.client.Download(ctx, p.link.ID, n, root, partial, mega.Progress(progress), options...)
 	return "MEGA MAC", err
 }
 func (s *Service) provider(source Source, proxy string) (cloud.Provider, error) {

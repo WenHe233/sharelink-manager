@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/WenHe233/sharelink-manager/internal/cloud"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParsePublicFolderLinks(t *testing.T) {
@@ -32,6 +34,89 @@ func TestParsePublicFolderLinks(t *testing.T) {
 		if _, err := ParseLink(input); err == nil {
 			t.Fatalf("accepted invalid link: %s", input)
 		}
+	}
+}
+
+func TestStreamedRetryRewindsToAESBlock(t *testing.T) {
+	plain, key := fixture()
+	block, _ := nodeCipher(key)
+	ciphertext := make([]byte, len(plain))
+	cipher.NewCTR(block, make([]byte, 16)).XORKeyStream(ciphertext, plain)
+	starts := make(chan int64, 4)
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"g": server.URL + "/data", "s": len(plain)}})
+			return
+		}
+		var start, end int64
+		_, _ = fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/data/"), "%d-%d", &start, &end)
+		starts <- start
+		if start == 0 {
+			_, _ = w.Write(ciphertext[:60007])
+			return
+		}
+		_, _ = w.Write(ciphertext[start : end+1])
+	}))
+	defer server.Close()
+	client, _ := NewClient("")
+	client.HTTP, client.Endpoint = server.Client(), server.URL
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	node := Node{ID: "file0001", Size: int64(len(plain)), Key: base64.RawURLEncoding.EncodeToString(key)}
+	progress := []int64{}
+	err = client.Download(context.Background(), "abcdefgh", node, root, "stream.part", func(n int64, _ bool) { progress = append(progress, n) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if <-starts != 0 || <-starts != 60000 {
+		t.Fatal("streamed retry ignored AES alignment")
+	}
+	data, _ := root.ReadFile("stream.part")
+	if !bytes.Equal(data, plain) || len(progress) < 6 {
+		t.Fatal("stream output or incremental progress differs")
+	}
+}
+
+func TestMEGALimitWaitCanBeCanceled(t *testing.T) {
+	plain, key := fixture()
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"g": server.URL + "/data", "s": len(plain)}})
+			return
+		}
+		_, _ = w.Write(make([]byte, len(plain)))
+	}))
+	defer server.Close()
+	client, _ := NewClient("")
+	client.HTTP, client.Endpoint = server.Client(), server.URL
+	root, _ := os.OpenRoot(t.TempDir())
+	defer root.Close()
+	limit := cloud.NewBandwidthLimiter(1)
+	_ = limit.WaitN(context.Background(), cloud.BandwidthBurst)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Download(ctx, "abcdefgh", Node{ID: "file0001", Size: int64(len(plain)), Key: base64.RawURLEncoding.EncodeToString(key)}, root, "limit.part", nil, cloud.DownloadOptions{Limiter: limit})
+	}()
+	select {
+	case err := <-done:
+		t.Fatal("download did not use limiter", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("MEGA limiter ignored pause")
 	}
 }
 

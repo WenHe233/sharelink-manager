@@ -49,6 +49,15 @@ func (f *fixture) row(id, name string, folder bool) map[string]any {
 }
 func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if (f.mode == "server_wait_metadata" && strings.HasPrefix(r.URL.Path, "/meta/")) || (strings.HasPrefix(f.mode, "server_wait_content") && r.URL.Path == "/content") {
+		w.Header().Set("Retry-After", "3600")
+		if strings.HasSuffix(f.mode, "html") || f.mode == "server_wait_metadata" {
+			w.Header().Set("Content-Type", "text/html")
+		}
+		w.WriteHeader(500)
+		fmt.Fprint(w, "server temporarily unavailable")
+		return
+	}
 	switch {
 	case r.URL.Path == "/:f:/g/share":
 		f.shares.Add(1)
@@ -326,4 +335,76 @@ func TestLiveOneDriveShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("Downloaded and verified %d bytes (%s)", smallest.Size, check)
+}
+
+func TestOneDriveSharedLimiterUpdatesActiveDownload(t *testing.T) {
+	f := newFixture(t, "normal", "")
+	c := f.client("")
+	remote, _ := json.Marshal(remoteData{MetadataURL: f.server.URL + "/meta/file-one"})
+	n := cloud.Node{ID: "file-one", Size: int64(len(f.data)), Version: "ctag:version-1", RemoteData: string(remote)}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	limit := cloud.NewBandwidthLimiter(1)
+	_ = limit.WaitN(context.Background(), cloud.BandwidthBurst)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Download(context.Background(), n, root, "limited.part", nil, cloud.DownloadOptions{Limiter: limit})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatal("OneDrive did not use limiter", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	limit.Update(0)
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("active OneDrive download did not react to limit change")
+	}
+	data, _ := root.ReadFile("limited.part")
+	if !bytes.Equal(data, f.data) {
+		t.Fatal("limited payload differs")
+	}
+}
+
+func TestServerRetryAfterIsReturnedToScheduler(t *testing.T) {
+	before := time.Now().Add(time.Hour).Unix()
+	err := waitRetry(context.Background(), "3600", 0)
+	kind, retry, deadline := cloud.Failure(err)
+	if !retry || kind != "throttled" || deadline < before {
+		t.Fatal(kind, deadline, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !errors.Is(waitRetry(ctx, "3600", 0), context.Canceled) {
+		t.Fatal("server delay ignored cancellation")
+	}
+}
+
+func TestServerErrorsPreserveCooldownIncludingHTMLResponses(t *testing.T) {
+	for _, mode := range []string{"server_wait_metadata", "server_wait_content", "server_wait_content_html"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, mode, "")
+			remote, _ := json.Marshal(remoteData{MetadataURL: f.server.URL + "/meta/file-one"})
+			node := cloud.Node{ID: "file-one", Size: int64(len(f.data)), Version: "ctag:version-1", RemoteData: string(remote)}
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			deadline := time.Now().Add(time.Hour).Unix()
+			_, err = f.client("").Download(context.Background(), node, root, "test.part", nil)
+			kind, retry, notBefore := cloud.Failure(err)
+			if kind != "server" || !retry || notBefore < deadline {
+				t.Fatal("server response lost classification or cooldown", kind, retry, notBefore, err)
+			}
+		})
+	}
 }

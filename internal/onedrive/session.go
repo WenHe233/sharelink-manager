@@ -17,7 +17,6 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +32,14 @@ type accessError struct {
 
 func (e *accessError) Error() string    { return e.message }
 func access(code, message string) error { return &accessError{code, message} }
+
+func (e *accessError) Unwrap() error {
+	kind := "auth"
+	if e.code == "missing" {
+		kind = "missing"
+	}
+	return &cloud.TransferError{Kind: kind, Message: e.message}
+}
 
 type session struct {
 	http                   *http.Client
@@ -129,15 +136,15 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 			if ctx.Err() != nil {
 				return "", nil, ctx.Err()
 			}
-			return "", nil, errors.New("无法连接分享页面，请检查网络或代理")
+			return "", nil, cloud.NetworkError(ctx, err, "无法连接分享页面，请检查网络或代理")
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			return "", nil, statusError(resp.StatusCode)
+			return "", nil, responseError(resp.StatusCode, resp.Header.Get("Retry-After"))
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if err != nil {
-			return "", nil, errors.New("分享页面读取中断")
+			return "", nil, cloud.NetworkError(ctx, err, "分享页面读取中断")
 		}
 		return resp.Request.URL.String(), data, nil
 	}
@@ -244,23 +251,35 @@ func statusError(status int) error {
 	case 404, 410:
 		return access("missing", "分享链接已失效或项目已删除")
 	case 429:
-		return access("throttled", "OneDrive 请求过于频繁，请稍后重试")
+		return cloud.HTTPError(status, "", "OneDrive 请求过于频繁，请稍后重试")
 	default:
-		return fmt.Errorf("OneDrive 返回 HTTP %d", status)
+		return cloud.HTTPError(status, "", fmt.Sprintf("OneDrive 返回 HTTP %d", status))
 	}
 }
+
+func responseError(status int, retryAfter string) error {
+	err := statusError(status)
+	if failure, ok := err.(*cloud.TransferError); ok {
+		failure.NotBefore = cloud.RetryAfter(retryAfter, time.Now())
+	}
+	return err
+}
+
 func waitRetry(ctx context.Context, value string, attempt int) error {
-	d := time.Duration(1<<attempt) * time.Second
-	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
-		d = time.Duration(seconds) * time.Second
-	} else if t, err := http.ParseTime(value); err == nil {
-		d = max(time.Duration(0), time.Until(t))
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	// Do not busy-loop or retry earlier than a large server-mandated delay.
-	if d > 2*time.Minute {
-		return access("throttled", "OneDrive 要求较长等待，请稍后重试")
+	now := time.Now()
+	if deadline := cloud.RetryAfter(value, now); deadline > now.Unix() {
+		return &cloud.TransferError{Kind: "throttled", Message: "OneDrive 要求等待后重试", NotBefore: deadline}
 	}
-	timer := time.NewTimer(d)
+	if value == "0" {
+		return nil
+	}
+	if date, err := http.ParseTime(value); err == nil && !date.After(now) {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(1<<min(max(attempt, 0), 6)) * time.Second)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -321,10 +340,10 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 				}
 				continue
 			}
-			return errors.New("元数据请求中断，请检查网络或代理")
+			return cloud.NetworkError(ctx, err, "元数据请求中断，请检查网络或代理")
 		}
 		status := resp.StatusCode
-		if status == 401 || status == 403 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		if status == 401 || status == 403 || (status >= 200 && status < 300 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
 			resp.Body.Close()
 			if !refreshed {
 				c.expire(s)
@@ -342,16 +361,16 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 				}
 				continue
 			}
-			return statusError(status)
+			return responseError(status, retry)
 		}
 		if status < 200 || status >= 300 {
 			resp.Body.Close()
-			return statusError(status)
+			return responseError(status, resp.Header.Get("Retry-After"))
 		}
 		rawJSON, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return errors.New("目录数据传输中断")
+			return cloud.NetworkError(ctx, readErr, "目录数据传输中断")
 		}
 		if len(rawJSON) > maxJSON {
 			return errors.New("单页目录响应超过大小限制")

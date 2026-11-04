@@ -46,6 +46,23 @@ func NewClient(proxy string) (*Client, error) {
 
 type APIError int
 
+func (e APIError) Unwrap() error {
+	kind := "protocol"
+	switch int(e) {
+	case -3, -18:
+		kind = "server"
+	case -4, -19:
+		kind = "throttled"
+	case -17, -24, -29, -401:
+		kind = "quota"
+	case -9:
+		kind = "missing"
+	case -11, -16:
+		kind = "auth"
+	}
+	return &cloud.TransferError{Kind: kind, Message: e.Error()}
+}
+
 func (e APIError) Error() string {
 	messages := map[int]string{-2: "MEGA 拒绝了请求参数", -3: "MEGA 暂时繁忙，请稍后重试", -4: "请求过于频繁，请稍后重试", -9: "分享链接已失效或文件已删除", -11: "无法访问此分享链接", -16: "分享内容已被 MEGA 停用", -17: "MEGA 传输配额不足，请稍后继续", -18: "文件暂时不可用，请稍后重试", -19: "连接数过多，请减少同时下载数", -24: "MEGA 传输配额不足", -29: "分享者的账户超出配额", -401: "分享者的传输配额不足"}
 	if msg, ok := messages[int(e)]; ok {
@@ -83,7 +100,7 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return errors.New("无法连接 MEGA，请检查网络或在设置中配置代理")
+			return cloud.NetworkError(ctx, err, "无法连接 MEGA，请检查网络或在设置中配置代理")
 		}
 		if challenge := resp.Header.Get("X-Hashcash"); challenge != "" {
 			resp.Body.Close()
@@ -96,16 +113,19 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024*1024+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return errors.New("读取 MEGA 响应失败，请重试")
+			return cloud.NetworkError(ctx, readErr, "读取 MEGA 响应失败，请重试")
 		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			if cloud.RetryAfter(resp.Header.Get("Retry-After"), time.Now()) > time.Now().Unix() {
+				return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+			}
 			if attempt < 3 {
 				continue
 			}
-			return fmt.Errorf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode)
+			return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
 		}
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("MEGA 请求失败（HTTP %d）", resp.StatusCode)
+			return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 请求失败（HTTP %d）", resp.StatusCode))
 		}
 		if len(data) > 256*1024*1024 {
 			return errors.New("目录响应超过 256 MiB，无法处理")

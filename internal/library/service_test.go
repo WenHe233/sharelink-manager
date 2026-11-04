@@ -98,7 +98,7 @@ func TestServiceImportScanQueueDownloadAndFailureRecovery(t *testing.T) {
 	}
 	defer s.Close()
 	downloadDir := t.TempDir()
-	if err = s.SaveSettings(Settings{DownloadDir: downloadDir, PathTemplate: "{provider}/{source_name}/{share_path}/{stem}{ext}", ScanHours: 0, Concurrent: 2, Theme: "light"}); err != nil {
+	if err = s.SaveSettings(Settings{RetryLimit: 5, DownloadDir: downloadDir, PathTemplate: "{provider}/{source_name}/{share_path}/{stem}{ext}", ScanHours: 0, Concurrent: 2, Theme: "light"}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := s.Import("https://mega.nz/folder/abcdefgh#AAAAAAAAAAAAAAAAAAAAAA", "")

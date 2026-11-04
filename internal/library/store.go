@@ -95,7 +95,11 @@ CREATE TABLE IF NOT EXISTS watch_seen (
 		db.Close()
 		return nil, err
 	}
-	_, err = db.Exec(`UPDATE sources SET status=CASE WHEN last_scan>0 THEN 'ready' ELSE 'pending' END WHERE status='scanning'; UPDATE downloads SET status='paused',error='上次退出时任务尚未完成，点击继续恢复' WHERE status IN ('queued','downloading','verifying')`)
+	if err = migrateTransfers(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	err = s.recoverDownloads()
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -110,18 +114,28 @@ func errorFingerprint(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func defaultSettings() Settings {
+	home, _ := os.UserHomeDir()
+	return Settings{DownloadDir: filepath.Join(home, "Downloads", "sharelink-manager"), PathTemplate: DefaultPathTemplate, ScanHours: 6, Concurrent: 2, ScanOnStartup: true, Theme: "system", AutoRetry: true, RetryLimit: 5, CloseBehavior: "ask"}
+}
+
 func (s *Store) Settings() (Settings, error) {
 	var raw string
 	err := s.DB.QueryRow("SELECT value FROM settings WHERE id=1").Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		home, _ := os.UserHomeDir()
-		return Settings{DownloadDir: filepath.Join(home, "Downloads", "sharelink-manager"), PathTemplate: DefaultPathTemplate, ScanHours: 6, Concurrent: 2, ScanOnStartup: true, Theme: "system"}, nil
+		return defaultSettings(), nil
 	}
 	if err != nil {
 		return Settings{}, err
 	}
-	var settings Settings
+	settings := defaultSettings()
 	err = json.Unmarshal([]byte(raw), &settings)
+	if settings.RetryLimit == 0 {
+		settings.RetryLimit = 5
+	}
+	if settings.CloseBehavior == "" {
+		settings.CloseBehavior = "ask"
+	}
 	settings.PathTemplate = normalizePathTemplate(settings.PathTemplate)
 	if settings.Theme == "" {
 		settings.Theme = "system"

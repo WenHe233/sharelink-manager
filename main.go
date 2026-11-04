@@ -22,7 +22,6 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"github.com/WenHe233/sharelink-manager/internal/library"
 )
@@ -35,23 +34,25 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Use an isolated data directory")
 	port := flag.Int("port", 34115, "Loopback port for --serve")
 	flag.Parse()
-	instanceID := "722d5a12-0aff-4cc9-82ad-b1d9253cac67"
-	if *dataDir != "" {
-		absolute, err := filepath.Abs(*dataDir)
-		if err != nil {
-			showStartupError(err)
-			return
-		}
-		*dataDir = absolute
-		sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(absolute))))
-		instanceID = fmt.Sprintf("sharelink-manager-%x", sum[:12])
-	}
 	if *dataDir == "" {
 		base, err := os.UserConfigDir()
 		if err != nil {
 			log.Fatal(err)
 		}
 		*dataDir = filepath.Join(base, "sharelink-manager")
+	}
+	absolute, err := filepath.Abs(*dataDir)
+	if err != nil {
+		showStartupError(err)
+		return
+	}
+	*dataDir = absolute
+	// Explicitly selecting the default directory must share its instance lock.
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(absolute))))
+	instanceID := fmt.Sprintf("sharelink-manager-%x", sum[:12])
+	if base, err := os.UserConfigDir(); err == nil && strings.EqualFold(absolute, filepath.Join(base, "sharelink-manager")) {
+		// Keep the pre-1.1.1 lock when upgrading the default library.
+		instanceID = "722d5a12-0aff-4cc9-82ad-b1d9253cac67"
 	}
 	app := &App{ready: make(chan struct{})}
 	if *serve {
@@ -68,29 +69,29 @@ func main() {
 		}
 		return
 	}
-	defer func() {
-		if app.service != nil {
-			app.service.Close()
-		}
-	}()
-	err := wails.Run(&options.App{
+	defer app.shutdown()
+	err = wails.Run(&options.App{
 		Title: "sharelink-manager", Width: 1320, Height: 880, MinWidth: 1000, MinHeight: 680,
 		BackgroundColour: options.NewRGB(250, 250, 248),
 		AssetServer:      &assetserver.Options{Assets: assets},
 		OnStartup: func(ctx context.Context) {
 			app.ctx = ctx
+			app.prepareDesktop(ctx)
 			// Wails has acquired its single-instance lock before starting the database.
 			// A second launch must not reset the first instance's active transfers.
 			service, err := library.NewService(*dataDir)
 			if err != nil {
 				showStartupError(err)
-				runtime.Quit(ctx)
+				app.exitApplication()
 				return
 			}
 			app.service = service
+			app.startTray()
 			close(app.ready)
 		},
-		Bind: []interface{}{app},
+		OnBeforeClose: app.beforeClose,
+		OnShutdown:    func(context.Context) { app.shutdown() },
+		Bind:          []interface{}{app},
 		OnDomReady: func(ctx context.Context) {
 			if app.service != nil {
 				settings, err := app.service.GetSettings()
@@ -101,10 +102,7 @@ func main() {
 		},
 		EnableDefaultContextMenu: true,
 		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: instanceID, OnSecondInstanceLaunch: func(options.SecondInstanceData) {
-			if app.ctx != nil {
-				runtime.WindowUnminimise(app.ctx)
-				runtime.WindowShow(app.ctx)
-			}
+			app.restoreWindow()
 		}},
 		Windows: &windows.Options{WebviewUserDataPath: filepath.Join(*dataDir, "webview"), Theme: windows.SystemDefault, CustomTheme: &windows.ThemeSettings{
 			LightModeTitleBar: windows.RGB(250, 250, 248), LightModeTitleBarInactive: windows.RGB(250, 250, 248), LightModeTitleText: windows.RGB(35, 37, 32), LightModeTitleTextInactive: windows.RGB(100, 108, 95), LightModeBorder: windows.RGB(228, 230, 223), LightModeBorderInactive: windows.RGB(228, 230, 223),

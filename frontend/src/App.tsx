@@ -26,6 +26,7 @@ import { DirectoryTree } from "@/components/directory-tree";
 import { FilesView } from "@/components/files-view";
 import { SourcesView } from "@/components/sources-view";
 import { DownloadsView } from "@/components/downloads-view";
+import { CloseDialog } from "@/components/close-dialog";
 import { ActivityView, SettingsView } from "@/components/settings-view";
 
 type View = "files" | "sources" | "downloads" | "activity" | "settings";
@@ -162,7 +163,9 @@ export default function App() {
   };
   const activeCount =
     snapshot?.downloads.filter((d) =>
-      ["queued", "downloading", "verifying", "paused"].includes(d.status),
+      ["queued", "downloading", "verifying", "paused", "retry_wait"].includes(
+        d.status,
+      ),
     ).length || 0;
   const scanning = snapshot?.sources.some((s) => s.status === "scanning");
   const activeName =
@@ -297,6 +300,9 @@ export default function App() {
                 重新连接
               </Button>
             </ErrorPanel>
+          )}
+          {snapshot?.desktop.error && (
+            <ErrorPanel>{snapshot.desktop.error}</ErrorPanel>
           )}
           {!snapshot ? (
             <div className="boot-loading">
@@ -465,7 +471,7 @@ export default function App() {
           </p>
           <p>
             <Database size={15} />
-            自动扫描仅在软件运行时执行；关闭软件会暂停下载。
+            收起到托盘后继续扫描和下载；退出程序会保存进度。
           </p>
           <p>
             <Search size={15} />按 Ctrl + K 搜索，按 Ctrl + N 添加来源。
@@ -500,6 +506,7 @@ export default function App() {
       <Dialog open={legalOpen} onOpenChange={setLegalOpen} title="开源许可">
         <pre className="legal-text">{licenses}</pre>
       </Dialog>
+      <CloseDialog snapshot={snapshot} refresh={refresh} />
     </div>
   );
 }

@@ -158,7 +158,7 @@ func TestPathTemplateVariablesAndValidation(t *testing.T) {
 func TestQueueTemplatesCollisionDedupAndImmutablePaths(t *testing.T) {
 	s, source, folder := watchService(t)
 	dir := t.TempDir()
-	settings := Settings{DownloadDir: dir, PathTemplate: "{filename}", Theme: "system", Concurrent: 1}
+	settings := Settings{RetryLimit: 5, DownloadDir: dir, PathTemplate: "{filename}", Theme: "system", Concurrent: 1}
 	if err := s.SaveSettings(settings); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestDownloadRulesUpgradePreservesLegacyState(t *testing.T) {
 	var version int
 	_ = reopened.DB.QueryRow("PRAGMA user_version").Scan(&version)
 	persisted, _ := reopened.Watch(saved.ID)
-	if version != 5 || persisted.Pattern != "教程" {
+	if version != 6 || persisted.Pattern != "教程" {
 		t.Fatal("migration not idempotent")
 	}
 }

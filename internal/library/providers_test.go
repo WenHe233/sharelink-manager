@@ -19,7 +19,7 @@ type fakeProvider struct {
 }
 
 func (p fakeProvider) Scan(context.Context) (cloud.Folder, error) { return p.folder, p.err }
-func (p fakeProvider) Download(context.Context, cloud.Node, *os.Root, string, cloud.Progress) (string, error) {
+func (p fakeProvider) Download(context.Context, cloud.Node, *os.Root, string, cloud.Progress, ...cloud.DownloadOptions) (string, error) {
 	return "", errors.New("not used")
 }
 
@@ -96,7 +96,7 @@ func TestProviderMigrationPreservesMEGAState(t *testing.T) {
 	defer re.Close()
 	var version int
 	_ = re.DB.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 5 {
+	if version != 6 {
 		t.Fatal(version)
 	}
 	saved, err := re.Source(source.ID)

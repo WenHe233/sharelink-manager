@@ -2,9 +2,11 @@ package mega
 
 import (
 	"context"
+	"crypto/cipher"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/WenHe233/sharelink-manager/internal/cloud"
 	"io"
 	"net/http"
 	"os"
@@ -15,7 +17,14 @@ import (
 
 type Progress func(done int64, verifying bool)
 
-type QuotaError struct{ RetryAfter int }
+type QuotaError struct {
+	RetryAfter int
+	NotBefore  int64
+}
+
+func (e *QuotaError) Unwrap() error {
+	return &cloud.TransferError{Kind: "quota", Message: e.Error(), NotBefore: e.NotBefore}
+}
 
 func (e *QuotaError) Error() string {
 	if e.RetryAfter > 0 {
@@ -26,7 +35,11 @@ func (e *QuotaError) Error() string {
 
 // Download writes only into an opened directory root. Existing partial plaintext
 // is resumed on an AES block boundary and the entire file is verified before use.
-func (c *Client) Download(ctx context.Context, folderID string, node Node, root *os.Root, partial string, progress Progress) error {
+func (c *Client) Download(ctx context.Context, folderID string, node Node, root *os.Root, partial string, progress Progress, options ...cloud.DownloadOptions) error {
+	if progress == nil {
+		progress = func(int64, bool) {}
+	}
+	limiter := cloud.DownloadLimiter(options)
 	key, err := base64.RawURLEncoding.DecodeString(node.Key)
 	if err != nil || len(key) != 32 {
 		return errors.New("文件解密密钥无效，请重新扫描来源")
@@ -65,96 +78,103 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 			return err
 		}
 		if remoteSize != node.Size {
-			return errors.New("远端文件大小已变化，请重新扫描并加入下载")
+			return &cloud.TransferError{Kind: "changed", Message: "远端文件大小已变化，请重新扫描并加入下载"}
 		}
 	}
+	failures := 0
 	for offset < node.Size {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		end := min(offset+4*1024*1024, node.Size) - 1
-		var ciphertext []byte
-		for attempt := 0; attempt < 3; attempt++ {
-			if attempt > 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Duration(attempt) * time.Second):
-				}
-			}
-			ciphertext, err = c.fetchRange(ctx, downloadURL, offset, end)
-			if err == nil {
-				break
-			}
-			var quota *QuotaError
-			if errors.As(err, &quota) || ctx.Err() != nil {
+		// A failed streamed response can leave a partial AES block. Re-read that
+		// block on retry, using the same alignment rule as a restarted download.
+		aligned := offset - offset%16
+		if aligned != offset {
+			if err = f.Truncate(aligned); err != nil {
 				return err
 			}
-			if attempt < 2 {
-				var size int64
-				downloadURL, size, err = c.DownloadURL(ctx, folderID, node.ID)
-				if err != nil {
-					return err
-				}
-				if size != node.Size {
-					return errors.New("远端文件已变化，请重新扫描")
-				}
+			offset = aligned
+			if _, err = f.Seek(offset, io.SeekStart); err != nil {
+				return err
 			}
+			progress(offset, false)
 		}
+		stream, streamErr := streamAt(key, offset)
+		if streamErr != nil {
+			return streamErr
+		}
+		end := min(offset+4*1024*1024, node.Size) - 1
+		err = c.receiveRange(ctx, downloadURL, offset, end, &cipher.StreamWriter{S: stream, W: f}, limiter, func(n int64) { offset += n; progress(offset, false) })
+		if syncErr := f.Sync(); syncErr != nil {
+			return syncErr
+		}
+		if err == nil {
+			failures = 0
+			continue
+		}
+		kind, retryable, notBefore := cloud.Failure(err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retryable || kind == "quota" || notBefore > time.Now().Unix() || failures >= 2 || offset == node.Size {
+			return err
+		}
+		failures++
+		timer := time.NewTimer(time.Duration(failures) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		var size int64
+		downloadURL, size, err = c.DownloadURL(ctx, folderID, node.ID)
 		if err != nil {
 			return err
 		}
-		stream, err := streamAt(key, offset)
-		if err != nil {
-			return err
+		if size != node.Size {
+			return &cloud.TransferError{Kind: "changed", Message: "远端文件已变化，请重新扫描"}
 		}
-		stream.XORKeyStream(ciphertext, ciphertext)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err = f.Write(ciphertext); err != nil {
-			return fmt.Errorf("保存文件失败，请检查磁盘空间：%w", err)
-		}
-		if err = f.Sync(); err != nil {
-			return err
-		}
-		offset += int64(len(ciphertext))
-		progress(offset, false)
 	}
 	progress(offset, true)
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	if err = Verify(ctx, f, key, node.Size); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &cloud.TransferError{Kind: "integrity", Message: err.Error(), Cause: err}
 	}
 	return f.Sync()
 }
 
-func (c *Client) fetchRange(ctx context.Context, downloadURL string, start, end int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(downloadURL, "/")+fmt.Sprintf("/%d-%d", start, end), nil)
+func (c *Client) receiveRange(ctx context.Context, downloadURL string, start, end int64, destination io.Writer, limiter *cloud.BandwidthLimiter, progress func(int64)) error {
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, strings.TrimRight(downloadURL, "/")+fmt.Sprintf("/%d-%d", start, end), nil)
 	if err != nil {
-		return nil, errors.New("无效的下载地址")
+		return errors.New("无效的下载地址")
 	}
-	resp, err := c.HTTP.Do(req)
+	h := *c.HTTP
+	h.Timeout = 0
+	headerTimer := time.AfterFunc(2*time.Minute, cancel)
+	resp, err := h.Do(req)
+	headerTimer.Stop()
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, errors.New("下载连接中断，请检查网络后继续")
+		return cloud.NetworkError(ctx, err, "下载连接中断，请检查网络后继续")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 509 || resp.StatusCode == 429 {
 		seconds, _ := strconv.Atoi(resp.Header.Get("X-Mega-Time-Left"))
-		return nil, &QuotaError{RetryAfter: seconds}
+		deadline := cloud.RetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		if seconds > 0 {
+			deadline = max(deadline, cloud.RetryAfter(strconv.Itoa(seconds), time.Now()))
+		}
+		return &QuotaError{RetryAfter: seconds, NotBefore: deadline}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode)
+		return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("下载服务器返回 HTTP %d", resp.StatusCode))
 	}
-	want := end - start + 1
-	data, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
-	if err != nil || int64(len(data)) != want {
-		return nil, errors.New("下载数据长度不完整，请重试")
-	}
-	return data, nil
+	return cloud.CopyPayload(ctx, resp.Body, destination, end-start+1, limiter, cancel, progress)
 }

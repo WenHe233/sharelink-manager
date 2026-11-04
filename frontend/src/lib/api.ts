@@ -36,6 +36,11 @@ export interface Entry {
   url: string;
 }
 export interface Download {
+  retryCount: number;
+  nextRetryAt: number;
+  retryNotBefore: number;
+  errorKind: string;
+  pauseReason: string;
   verification: string;
   provider: Provider;
   id: string;
@@ -55,6 +60,11 @@ export interface Download {
   updated: number;
 }
 export interface Settings {
+  autoRetry: boolean;
+  retryLimit: number;
+  downloadLimitKiBps: number;
+  closeBehavior: "ask" | "tray" | "exit";
+  resumeOnStartup: boolean;
   downloadDir: string;
   pathTemplate: string;
   scanHours: number;
@@ -72,6 +82,12 @@ export interface Activity {
   time: number;
 }
 export interface Snapshot {
+  desktop: {
+    available: boolean;
+    trayAvailable: boolean;
+    closeRequested: boolean;
+    error: string;
+  };
   sources: Source[];
   downloads: Download[];
   activities: Activity[];
@@ -162,6 +178,12 @@ export interface QueueResult {
 
 declare global {
   interface Window {
+    runtime?: {
+      EventsOn: (
+        name: string,
+        callback: (...args: unknown[]) => void,
+      ) => () => void;
+    };
     go?: {
       main: { App: Record<string, (...args: unknown[]) => Promise<unknown>> };
     };

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/WenHe233/sharelink-manager/internal/library"
@@ -15,9 +16,18 @@ import (
 )
 
 type App struct {
-	ctx     context.Context
-	service *library.Service
-	ready   chan struct{}
+	desktopMu                                     sync.Mutex
+	shutdownOnce                                  sync.Once
+	tray                                          desktopTray
+	desktopEnabled                                bool
+	closeBehavior                                 string
+	closePending                                  bool
+	quitting                                      bool
+	trayError                                     string
+	showWindow, hideWindow, quitWindow, emitClose func()
+	ctx                                           context.Context
+	service                                       *library.Service
+	ready                                         chan struct{}
 }
 
 //go:embed LICENSE
@@ -41,7 +51,9 @@ func (a *App) GetSnapshot() (library.Snapshot, error) {
 	if a.service == nil {
 		return library.Snapshot{}, errors.New("资料库尚未准备完成")
 	}
-	return a.service.Snapshot()
+	snapshot, err := a.service.Snapshot()
+	snapshot.Desktop = a.desktopState()
+	return snapshot, err
 }
 func (a *App) Search(o library.SearchOptions) (library.SearchResult, error) {
 	return a.service.Search(o)
@@ -64,6 +76,9 @@ func (a *App) SaveSettings(settings library.Settings) error {
 	if err := a.service.SaveSettings(settings); err != nil {
 		return err
 	}
+	a.desktopMu.Lock()
+	a.closeBehavior = settings.CloseBehavior
+	a.desktopMu.Unlock()
 	return a.SetWindowTheme(settings.Theme)
 }
 func (a *App) SetWindowTheme(theme string) error {
@@ -216,6 +231,16 @@ func (a *App) dispatch(method string, args []json.RawMessage) (any, error) {
 		return json.Unmarshal(args[i], target)
 	}
 	switch method {
+	case "ResolveClose":
+		var action string
+		var remember bool
+		if err := read(0, &action); err != nil {
+			return nil, err
+		}
+		if err := read(1, &remember); err != nil {
+			return nil, err
+		}
+		return nil, a.ResolveClose(action, remember)
 	case "GetSnapshot":
 		return a.GetSnapshot()
 	case "GetLicenses":

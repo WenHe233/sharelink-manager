@@ -24,7 +24,7 @@ func (c *Client) checkedMetadata(ctx context.Context, n cloud.Node) (metadata, e
 		return m, err
 	}
 	if m.Size != n.Size || n.Version == "" || contentVersion(m.CTag, m.File.Hashes.QuickXor, m.Modified, m.Size) != n.Version {
-		return m, errors.New("远端文件内容已变化，请更新索引后重新加入下载")
+		return m, &cloud.TransferError{Kind: "changed", Message: "远端文件内容已变化，请更新索引后重新加入下载"}
 	}
 	u, err := url.Parse(m.URL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
@@ -33,7 +33,8 @@ func (c *Client) checkedMetadata(ctx context.Context, n cloud.Node) (metadata, e
 	return m, nil
 }
 
-func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, partial string, progress cloud.Progress) (string, error) {
+func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, partial string, progress cloud.Progress, options ...cloud.DownloadOptions) (string, error) {
+	limiter := cloud.DownloadLimiter(options)
 	m, err := c.checkedMetadata(ctx, n)
 	if err != nil {
 		return "", err
@@ -90,7 +91,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 				return "", ctx.Err()
 			}
 			if failures >= 2 {
-				return "", errors.New("下载连接中断，请稍后继续")
+				return "", cloud.NetworkError(ctx, e, "下载连接中断，请稍后继续")
 			}
 			failures++
 			if e = waitRetry(ctx, "", failures); e != nil {
@@ -103,12 +104,13 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			continue
 		}
 		status := resp.StatusCode
-		if status == 401 || status == 403 || status == 404 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		idle.Stop()
+		if status == 401 || status == 403 || status == 404 || (status >= 200 && status < 300 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
 			resp.Body.Close()
 			idle.Stop()
 			cancel()
 			if authRefresh {
-				return "", errors.New("下载地址无法访问，请稍后继续")
+				return "", access("expired", "下载地址无法访问，请稍后继续")
 			}
 			authRefresh = true
 			m, err = c.checkedMetadata(ctx, n)
@@ -123,7 +125,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			idle.Stop()
 			cancel()
 			if failures >= 2 {
-				return "", statusError(status)
+				return "", responseError(status, delay)
 			}
 			failures++
 			if err = waitRetry(ctx, delay, failures); err != nil {
@@ -159,9 +161,9 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			resp.Body.Close()
 			idle.Stop()
 			cancel()
-			return "", statusError(status)
+			return "", responseError(status, resp.Header.Get("Retry-After"))
 		}
-		readErr := copyExact(resp.Body, f, want, func(nread int64) { offset += nread; idle.Reset(2 * time.Minute); progress(offset, false) })
+		readErr := cloud.CopyPayload(ctx, resp.Body, f, want, limiter, cancel, func(nread int64) { offset += nread; progress(offset, false) })
 		resp.Body.Close()
 		idle.Stop()
 		cancel()
@@ -170,6 +172,9 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 				return "", ctx.Err()
 			}
 			if offset == n.Size {
+				return "", readErr
+			}
+			if _, retryable, _ := cloud.Failure(readErr); !retryable {
 				return "", readErr
 			}
 			if failures >= 2 {
@@ -225,7 +230,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			}
 		}
 		if base64.StdEncoding.EncodeToString(hash.Sum(nil)) != m.File.Hashes.QuickXor {
-			return "", errors.New("QuickXorHash 校验失败，请移除任务后重新下载")
+			return "", &cloud.TransferError{Kind: "integrity", Message: "QuickXorHash 校验失败，请移除任务后重新下载"}
 		}
 		verification = "QuickXorHash 与长度"
 	}
@@ -237,37 +242,4 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 		return "", errors.New("校验期间远端内容已变化，请重新加入下载")
 	}
 	return verification, f.Sync()
-}
-
-func copyExact(src io.Reader, dst io.Writer, want int64, progress func(int64)) error {
-	buf := make([]byte, 64<<10)
-	remaining := want
-	for remaining > 0 {
-		n, err := src.Read(buf[:min(int64(len(buf)), remaining)])
-		if n > 0 {
-			written, e := dst.Write(buf[:n])
-			if e != nil {
-				return e
-			}
-			if written != n {
-				return io.ErrShortWrite
-			}
-			remaining -= int64(n)
-			progress(int64(n))
-		}
-		if err != nil {
-			if err == io.EOF && remaining == 0 {
-				break
-			}
-			return errors.New("下载数据不完整，请稍后继续")
-		}
-		if n == 0 {
-			return errors.New("下载连接未返回数据")
-		}
-	}
-	var extra [1]byte
-	if n, err := src.Read(extra[:]); n != 0 || err != io.EOF {
-		return errors.New("下载响应长度与文件大小不匹配")
-	}
-	return nil
 }

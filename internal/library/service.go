@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,12 +17,17 @@ import (
 )
 
 type transfer struct {
-	cancel context.CancelFunc
-	next   string
-	speed  int64
+	lastSample  time.Time
+	cancel      context.CancelFunc
+	next        string
+	pauseReason string
+	speed       int64
 }
 type scanRun struct{ cancel context.CancelFunc }
 type Service struct {
+	limiter     *cloud.BandwidthLimiter
+	clock       func() time.Time
+	closeOnce   sync.Once
 	store       *Store
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -46,11 +52,27 @@ func newService(dir string, factory func(string) (*mega.Client, error)) (*Servic
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{store: store, ctx: ctx, cancel: cancel, running: map[string]*transfer{}, scans: map[string]*scanRun{}, scanSlots: make(chan struct{}, 2), wakeup: make(chan struct{}, 1), newClient: factory}
+	settings, err := store.Settings()
+	if err != nil {
+		cancel()
+		store.Close()
+		return nil, err
+	}
+	s.limiter = cloud.NewBandwidthLimiter(settings.DownloadLimitKiBps * 1024)
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
 }
-func (s *Service) Close() { s.cancel(); s.wg.Wait(); _ = s.store.Close() }
+func (s *Service) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.cancel()
+		_, _ = s.store.DB.Exec("UPDATE downloads SET status='paused',pause_reason='shutdown' WHERE status IN ('queued','retry_wait')")
+		s.mu.Unlock()
+		s.wg.Wait()
+		_ = s.store.Close()
+	})
+}
 func (s *Service) wake() {
 	select {
 	case s.wakeup <- struct{}{}:
@@ -63,15 +85,24 @@ func (s *Service) loop() {
 	s.scanDueWithSources(err == nil && settings.ScanOnStartup)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	retryTimer := time.NewTimer(time.Hour)
+	retryTimer.Stop()
+	defer retryTimer.Stop()
 	for {
+		s.pump()
+		retryTimer.Stop()
+		var retryWake <-chan time.Time
+		if delay, ok := s.nextRetryDelay(); ok {
+			retryTimer.Reset(delay)
+			retryWake = retryTimer.C
+		}
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.wakeup:
-			s.pump()
+		case <-retryWake:
 		case <-ticker.C:
 			s.scanDue()
-			s.pump()
 		}
 	}
 }
@@ -310,7 +341,7 @@ func (s *Service) IgnoreSourceError(id string, ignore bool) error {
 }
 
 func (s *Service) Snapshot() (Snapshot, error) {
-	result := Snapshot{DataDir: s.store.Dir, Version: "1.1.0"}
+	result := Snapshot{DataDir: s.store.Dir, Version: "1.1.1"}
 	var err error
 	if result.Sources, err = s.store.Sources(); err != nil {
 		return result, err
@@ -333,7 +364,9 @@ func (s *Service) Snapshot() (Snapshot, error) {
 	s.mu.Lock()
 	for i := range result.Downloads {
 		if run := s.running[result.Downloads[i].ID]; run != nil {
-			result.Downloads[i].Speed = run.speed
+			if time.Since(run.lastSample) < 2*time.Second {
+				result.Downloads[i].Speed = run.speed
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -341,6 +374,18 @@ func (s *Service) Snapshot() (Snapshot, error) {
 }
 
 func (s *Service) SaveSettings(settings Settings) error {
+	if settings.RetryLimit < 1 || settings.RetryLimit > 20 {
+		return errors.New("自动重试次数必须为 1 至 20")
+	}
+	if settings.DownloadLimitKiBps < 0 || settings.DownloadLimitKiBps > math.MaxInt64/1024 {
+		return errors.New("总限速必须是有效的非负整数，0 表示不限速")
+	}
+	if settings.CloseBehavior == "" {
+		settings.CloseBehavior = "ask"
+	}
+	if settings.CloseBehavior != "ask" && settings.CloseBehavior != "tray" && settings.CloseBehavior != "exit" {
+		return errors.New("无效的关闭窗口行为")
+	}
 	settings.PathTemplate = normalizePathTemplate(settings.PathTemplate)
 	if err := validatePathTemplate(settings.PathTemplate); err != nil {
 		return err
@@ -372,7 +417,32 @@ func (s *Service) SaveSettings(settings Settings) error {
 	probe.Close()
 	_ = os.Remove(probe.Name())
 	s.mu.Lock()
-	err = s.store.SaveSettings(settings)
+	tx, err := s.store.DB.Begin()
+	if err == nil {
+		raw, marshalErr := json.Marshal(settings)
+		err = marshalErr
+		if err == nil {
+			_, err = tx.Exec("INSERT INTO settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", string(raw))
+		}
+		if err == nil && !settings.AutoRetry {
+			_, err = tx.Exec("UPDATE downloads SET status='failed',next_retry_at=0 WHERE status='retry_wait' AND retry_count>0")
+		}
+		if err == nil {
+			_, err = tx.Exec("UPDATE downloads SET status='failed',next_retry_at=0 WHERE status='retry_wait' AND retry_count>?", settings.RetryLimit)
+		}
+		if err == nil {
+			err = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+	}
+	if err == nil {
+		if s.limiter == nil {
+			s.limiter = cloud.NewBandwidthLimiter(settings.DownloadLimitKiBps * 1024)
+		} else {
+			s.limiter.Update(settings.DownloadLimitKiBps * 1024)
+		}
+	}
 	s.mu.Unlock()
 	s.wake()
 	return err

@@ -22,6 +22,7 @@ import { bytes, date, errorText } from "@/lib/utils";
 
 const statuses: Record<string, string> = {
   queued: "等待下载",
+  retry_wait: "等待重试",
   downloading: "下载中",
   verifying: "正在校验",
   paused: "已暂停",
@@ -38,6 +39,17 @@ function category(name: string) {
   return "document";
 }
 
+function retryWait(d: Download) {
+  const seconds = Math.max(
+    0,
+    Math.ceil(Math.max(d.nextRetryAt, d.retryNotBefore) - Date.now() / 1000),
+  );
+  if (!seconds) return "已到期，等待空闲下载位置";
+  return seconds < 60
+    ? `${seconds} 秒后到期`
+    : `${Math.ceil(seconds / 60)} 分钟内到期`;
+}
+
 export function DownloadsView({
   snapshot,
   refresh,
@@ -51,7 +63,9 @@ export function DownloadsView({
   const [removing, setRemoving] = useState<Download | null>(null);
   const [busy, setBusy] = useState<string[]>([]);
   const active = snapshot.downloads.filter((d) =>
-    ["queued", "downloading", "verifying", "paused"].includes(d.status),
+    ["queued", "downloading", "verifying", "paused", "retry_wait"].includes(
+      d.status,
+    ),
   );
   const completed = snapshot.downloads.filter((d) => d.status === "completed");
   const failed = snapshot.downloads.filter((d) => d.status === "failed");
@@ -269,9 +283,36 @@ export function DownloadsView({
                         <span>{d.error}</span>
                       </div>
                     )}
+                    {d.status === "retry_wait" && (
+                      <p className="retry-note" aria-live="polite">
+                        {d.retryCount
+                          ? `等待第 ${d.retryCount} / ${snapshot.settings.retryLimit} 次自动重试`
+                          : "等待服务端允许下载"}
+                        ，{retryWait(d)}
+                        。下次尝试：
+                        {new Date(
+                          Math.max(d.nextRetryAt, d.retryNotBefore) * 1000,
+                        ).toLocaleString("zh-CN", { hour12: false })}
+                      </p>
+                    )}
+                    {d.status === "failed" &&
+                      d.retryCount >= snapshot.settings.retryLimit &&
+                      [
+                        "network",
+                        "timeout",
+                        "server",
+                        "throttled",
+                        "quota",
+                      ].includes(d.errorKind) && (
+                        <p className="retry-note">
+                          已达到自动重试次数上限，可手动重试。
+                        </p>
+                      )}
                   </div>
                   <div className="download-actions">
-                    {working || d.status === "queued" ? (
+                    {working ||
+                    d.status === "queued" ||
+                    d.status === "retry_wait" ? (
                       <>
                         <Button
                           variant="outline"
@@ -316,17 +357,19 @@ export function DownloadsView({
                         {d.status === "failed" ? <RotateCw /> : <Play />}
                       </Button>
                     )}
-                    {!working && d.status !== "queued" && (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        title="移除任务"
-                        aria-label={`移除 ${d.name} 任务`}
-                        onClick={() => setRemoving(d)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    )}
+                    {!working &&
+                      d.status !== "queued" &&
+                      d.status !== "retry_wait" && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="移除任务"
+                          aria-label={`移除 ${d.name} 任务`}
+                          onClick={() => setRemoving(d)}
+                        >
+                          <Trash2 />
+                        </Button>
+                      )}
                   </div>
                 </article>
               );
