@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -46,7 +47,27 @@ var (
 	windowCallback      = syscall.NewCallback(trayWindowProc)
 )
 
-const trayMessage = 0x8001
+const (
+	trayMessage = 0x8001
+
+	nimAdd        = 0x00000000
+	nimModify     = 0x00000001
+	nimDelete     = 0x00000002
+	nimSetVersion = 0x00000004
+
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+	nifShowTip = 0x00000080
+
+	niifInfo  = 0x00000001
+	niifError = 0x00000003
+
+	mfString    = 0x00000000
+	mfGrayed    = 0x00000001
+	mfSeparator = 0x00000800
+)
 
 type point struct{ X, Y int32 }
 type message struct {
@@ -88,10 +109,18 @@ type Tray struct {
 	done           chan struct{}
 	taskbarCreated uint32
 	icon           uintptr
+
+	notifyMu    sync.Mutex
+	tooltip     string
+	shellNotify func(action uintptr, data *iconData) bool
 }
 
 func New(callbacks Callbacks) (*Tray, error) {
-	t := &Tray{callbacks: callbacks, done: make(chan struct{})}
+	t := &Tray{
+		callbacks: callbacks,
+		done:      make(chan struct{}),
+		tooltip:   defaultTooltip,
+	}
 	ready := make(chan error, 1)
 	go t.loop(ready)
 	if err := <-ready; err != nil {
@@ -102,6 +131,55 @@ func New(callbacks Callbacks) (*Tray, error) {
 }
 
 func (t *Tray) Available() bool { return t != nil && t.available.Load() }
+
+// SetTooltip updates the tray hover tooltip safely from any goroutine.
+// Text is safely truncated to 127 UTF-16 code units without splitting surrogate pairs.
+func (t *Tray) SetTooltip(text string) {
+	if t == nil {
+		return
+	}
+	tip := strings.TrimSpace(text)
+	if tip == "" {
+		tip = defaultTooltip
+	}
+	t.notifyMu.Lock()
+	defer t.notifyMu.Unlock()
+	t.tooltip = tip
+	hwnd := t.window.Load()
+	if !t.available.Load() || hwnd == 0 {
+		return
+	}
+	data := t.tooltipData(hwnd, tip)
+	t.callNotify(nimModify, &data)
+}
+
+// ShowNotification displays a native Shell_NotifyIconW balloon/toast notification
+// safely from any goroutine without writing to the Windows registry.
+func (t *Tray) ShowNotification(title, body string, isError bool) {
+	if t == nil {
+		return
+	}
+	title = strings.TrimSpace(title)
+	body = strings.TrimSpace(body)
+	if title == "" && body == "" {
+		return
+	}
+	if body == "" {
+		body = title
+	}
+	if title == "" {
+		title = defaultTooltip
+	}
+	t.notifyMu.Lock()
+	defer t.notifyMu.Unlock()
+	hwnd := t.window.Load()
+	if !t.available.Load() || hwnd == 0 {
+		return
+	}
+	data := t.notificationData(hwnd, title, body, isError)
+	t.callNotify(nimModify, &data)
+}
+
 func (t *Tray) Close() {
 	if t == nil {
 		return
@@ -158,9 +236,11 @@ func (t *Tray) loop(ready chan<- error) {
 		return
 	}
 	defer func() {
+		t.notifyMu.Lock()
 		t.available.Store(false)
-		data := t.data()
-		_, _, _ = notifyIcon.Call(2, uintptr(unsafe.Pointer(&data)))
+		data := t.dataLocked()
+		t.callNotify(nimDelete, &data)
+		t.notifyMu.Unlock()
 	}()
 	ready <- nil
 	for {
@@ -178,21 +258,77 @@ func (t *Tray) loop(ready chan<- error) {
 	}
 }
 
+func (t *Tray) callNotify(action uintptr, data *iconData) bool {
+	if t.shellNotify != nil {
+		return t.shellNotify(action, data)
+	}
+	ok, _, _ := notifyIcon.Call(action, uintptr(unsafe.Pointer(data)))
+	return ok != 0
+}
+
 func (t *Tray) data() iconData {
-	d := iconData{Window: t.window.Load(), ID: 1, Flags: 1 | 2 | 4 | 0x80, Callback: trayMessage, Icon: t.icon, Version: 4}
+	t.notifyMu.Lock()
+	defer t.notifyMu.Unlock()
+	return t.dataLocked()
+}
+
+func (t *Tray) dataLocked() iconData {
+	tip := t.tooltip
+	if tip == "" {
+		tip = defaultTooltip
+	}
+	d := iconData{
+		Window:   t.window.Load(),
+		ID:       1,
+		Flags:    nifMessage | nifIcon | nifTip | nifShowTip,
+		Callback: trayMessage,
+		Icon:     t.icon,
+		Version:  4,
+	}
 	d.Size = uint32(unsafe.Sizeof(d))
-	label, _ := windows.UTF16FromString("sharelink-manager")
-	copy(d.Tip[:], label)
+	copyUTF16Into(d.Tip[:], tip)
+	return d
+}
+
+func (t *Tray) tooltipData(hwnd uintptr, tip string) iconData {
+	d := iconData{
+		Window:  hwnd,
+		ID:      1,
+		Flags:   nifTip | nifShowTip,
+		Version: 4,
+	}
+	d.Size = uint32(unsafe.Sizeof(d))
+	copyUTF16Into(d.Tip[:], tip)
+	return d
+}
+
+func (t *Tray) notificationData(hwnd uintptr, title, body string, isError bool) iconData {
+	infoFlags := uint32(niifInfo)
+	if isError {
+		infoFlags = niifError
+	}
+	d := iconData{
+		Window:    hwnd,
+		ID:        1,
+		Flags:     nifInfo,
+		Version:   4,
+		InfoFlags: infoFlags,
+	}
+	d.Size = uint32(unsafe.Sizeof(d))
+	copyUTF16Into(d.Title[:], title)
+	copyUTF16Into(d.Info[:], body)
 	return d
 }
 
 func (t *Tray) addIcon() error {
-	data := t.data()
-	if ok, _, _ := notifyIcon.Call(0, uintptr(unsafe.Pointer(&data))); ok == 0 {
+	t.notifyMu.Lock()
+	defer t.notifyMu.Unlock()
+	data := t.dataLocked()
+	if !t.callNotify(nimAdd, &data) {
 		t.available.Store(false)
 		return errors.New("无法显示托盘图标，请通过主窗口操作或退出")
 	}
-	_, _, _ = notifyIcon.Call(4, uintptr(unsafe.Pointer(&data)))
+	t.callNotify(nimSetVersion, &data)
 	t.available.Store(true)
 	return nil
 }
@@ -216,8 +352,8 @@ func trayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		switch {
 		case msg == trayMessage:
 			switch uint32(lParam & 0xffff) {
-			case 0x0202, 0x0400, 0x0401:
-				invoke(t.callbacks.Show)
+			case 0x0202, 0x0400, 0x0401, 0x0405:
+				invoke(t.callbacks.show())
 			case 0x0205, 0x007b:
 				t.menu()
 			}
@@ -228,7 +364,7 @@ func trayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case msg == 0x0011:
 			return 1 // WM_QUERYENDSESSION
 		case msg == 0x0016 && wParam != 0:
-			invoke(t.callbacks.Exit)
+			invoke(t.callbacks.exit())
 			return 0
 		case msg == 0x0010:
 			_, _, _ = destroyWindow.Call(hwnd)
@@ -248,24 +384,40 @@ func (t *Tray) menu() {
 		return
 	}
 	defer destroyMenu.Call(menu)
-	for i, label := range []string{"显示窗口", "打开下载目录", "退出"} {
-		if i == 2 {
-			_, _, _ = appendMenu.Call(menu, 0x800, 0, 0)
+	for _, entry := range buildMenuEntries(t.callbacks) {
+		if entry.separator {
+			_, _, _ = appendMenu.Call(menu, mfSeparator, 0, 0)
+			continue
 		}
-		text, _ := windows.UTF16PtrFromString(label)
-		_, _, _ = appendMenu.Call(menu, 0, uintptr(i+1), uintptr(unsafe.Pointer(text)))
+		flags := uintptr(mfString)
+		if !entry.enabled {
+			flags |= mfGrayed
+		}
+		text, _ := windows.UTF16PtrFromString(entry.label)
+		_, _, _ = appendMenu.Call(menu, flags, entry.id, uintptr(unsafe.Pointer(text)))
 	}
 	var position point
 	_, _, _ = getCursorPos.Call(uintptr(unsafe.Pointer(&position)))
-	_, _, _ = setForegroundWindow.Call(t.window.Load())
-	choice, _, _ := trackMenu.Call(menu, 0x0100|0x0080|0x0002, uintptr(position.X), uintptr(position.Y), 0, t.window.Load(), 0)
-	_, _, _ = postMessage.Call(t.window.Load(), 0, 0, 0)
+	hwnd := t.window.Load()
+	_, _, _ = setForegroundWindow.Call(hwnd)
+	choice, _, _ := trackMenu.Call(menu, 0x0100|0x0080|0x0002, uintptr(position.X), uintptr(position.Y), 0, hwnd, 0)
+	_, _, _ = postMessage.Call(hwnd, 0, 0, 0)
+	t.dispatchMenuChoice(choice)
+}
+
+func (t *Tray) dispatchMenuChoice(choice uintptr) {
 	switch choice {
-	case 1:
-		invoke(t.callbacks.Show)
-	case 2:
-		invoke(t.callbacks.OpenDownloads)
-	case 3:
-		invoke(t.callbacks.Exit)
+	case menuIDShow:
+		invoke(t.callbacks.show())
+	case menuIDPauseAll:
+		invoke(t.callbacks.pauseAll())
+	case menuIDResumeAll:
+		invoke(t.callbacks.resumeAll())
+	case menuIDCheckWatches:
+		invoke(t.callbacks.checkWatches())
+	case menuIDOpenDownloads:
+		invoke(t.callbacks.openDownloads())
+	case menuIDExit:
+		invoke(t.callbacks.exit())
 	}
 }
