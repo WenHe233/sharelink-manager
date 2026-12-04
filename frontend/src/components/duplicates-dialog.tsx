@@ -91,7 +91,8 @@ export function DuplicatesDialog({
       const existing = map.get(key);
       if (
         !existing ||
-        d.status === "completed" ||
+        (d.status === "completed" &&
+          (existing.status !== "completed" || d.updated > existing.updated)) ||
         (existing.status !== "completed" && d.updated > existing.updated)
       ) {
         map.set(key, d);
@@ -312,12 +313,12 @@ export function DuplicatesDialog({
                 </div>
                 <div className="divide-y divide-border">
                   {group.entries.map((entry) => {
-                    const fallbackDownload = downloadMap.get(
+                    const liveDownload = downloadMap.get(
                       `${entry.sourceId}:${entry.nodeId}`,
                     );
                     const dlStatus =
-                      entry.downloadStatus || fallbackDownload?.status;
-                    const dlId = entry.downloadId || fallbackDownload?.id;
+                      liveDownload?.status || entry.downloadStatus;
+                    const dlId = liveDownload?.id || entry.downloadId;
                     return (
                       <div
                         key={entry.id}

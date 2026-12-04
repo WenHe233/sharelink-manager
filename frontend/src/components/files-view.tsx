@@ -339,7 +339,7 @@ export function FilesView({
     .map((s) => `${s.id}:${s.rootId}:${s.lastScan}:${s.files}:${s.folders}`)
     .join("|");
 
-  // Map downloads by sourceId:nodeId for instant download status fallback
+  // Map downloads by sourceId:nodeId so live snapshot status overrides stale search-time status
   const downloadMap = useMemo(() => {
     const map = new Map<string, Download>();
     for (const d of snapshot.downloads) {
@@ -347,7 +347,8 @@ export function FilesView({
       const prev = map.get(key);
       if (
         !prev ||
-        d.status === "completed" ||
+        (d.status === "completed" &&
+          (prev.status !== "completed" || d.updated > prev.updated)) ||
         (prev.status !== "completed" && d.updated > prev.updated)
       ) {
         map.set(key, d);
@@ -358,10 +359,10 @@ export function FilesView({
 
   const getEntryDownload = useCallback(
     (entry: Entry): { status?: string; id?: string } => {
-      const fallback = downloadMap.get(`${entry.sourceId}:${entry.nodeId}`);
+      const live = downloadMap.get(`${entry.sourceId}:${entry.nodeId}`);
       return {
-        status: entry.downloadStatus || fallback?.status,
-        id: entry.downloadId || fallback?.id,
+        status: live?.status || entry.downloadStatus,
+        id: live?.id || entry.downloadId,
       };
     },
     [downloadMap],
@@ -469,12 +470,16 @@ export function FilesView({
     lastClickedIndexRef.current = null;
   }, [sort, pageSize]);
 
+  const isAtSourceRoot =
+    !location.nodeId ||
+    Boolean(currentSource?.rootId && nodeId === currentSource.rootId);
+
   const buildSearchOptions = useCallback(
     (offset: number, limit: number): SearchOptions => ({
       query: debounced,
       sourceId,
       parentId: searching ? "" : nodeId,
-      scopeNodeId: searching ? nodeId : "",
+      scopeNodeId: searching && !isAtSourceRoot ? nodeId : "",
       category,
       ext: debouncedExt.trim() || undefined,
       exclude: debouncedExclude.trim() || undefined,
@@ -493,6 +498,7 @@ export function FilesView({
       sourceId,
       searching,
       nodeId,
+      isAtSourceRoot,
       category,
       debouncedExt,
       debouncedExclude,
