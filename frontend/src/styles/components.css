@@ -977,6 +977,8 @@
   .folder-watch.watch-active {
     color: var(--status-success-fg);
     background: var(--status-success-bg);
+    --accent: var(--status-success-bg);
+    --accent-foreground: var(--status-success-fg);
   }
 
   .monitor-count {
@@ -1123,11 +1125,11 @@
   }
 
   .explorer-table .action-col {
-    width: 108px;
+    width: 124px;
   }
 
   .source-table .action-col {
-    width: 80px;
+    width: 88px;
   }
 
   .source-table .contents-col {
@@ -1286,8 +1288,8 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 2px;
-    padding-right: 4px;
+    gap: 0;
+    padding-right: 2px;
   }
 
   .row-actions button {
@@ -1921,6 +1923,7 @@
   }
 
   .dialog-content {
+    width: min(560px, calc(100vw - 40px));
     transform: translate(-50%, -50%);
     animation: dialog-appear 0.16s cubic-bezier(0.16, 1, 0.3, 1);
     will-change: transform, opacity;
@@ -3010,9 +3013,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 4px;
-    margin-left: -4px;
-    margin-right: -4px;
-    padding: 9px 0;
+    margin-left: -6px;
+    margin-right: -6px;
+    padding: 8px 0;
     border-top: 1px solid var(--border);
     user-select: none;
   }
@@ -3020,7 +3023,7 @@
   .source-card-footer > div {
     display: flex;
     align-items: center;
-    gap: 1px;
+    gap: 0;
   }
 
   .source-card-footer > button {
@@ -3045,7 +3048,13 @@
     height: 14px;
   }
 
-  .source-card-footer .delete-action:hover {
+  .delete-action {
+    --accent: var(--status-danger-bg);
+    --accent-foreground: var(--status-danger-fg);
+  }
+
+  .source-card-footer .delete-action:hover,
+  .delete-action:hover {
     color: var(--status-danger-fg);
     background: var(--status-danger-bg);
   }
@@ -4010,11 +4019,11 @@
     }
 
     .explorer-table .action-col {
-      width: 104px;
+      width: 122px;
     }
 
     .source-table .action-col {
-      width: 72px;
+      width: 86px;
     }
 
     .row-actions button {
@@ -4042,7 +4051,7 @@
 
     .watch-actions {
       flex-wrap: wrap;
-      width: 70px;
+      width: 76px;
     }
   }
 }
