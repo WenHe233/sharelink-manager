@@ -29,6 +29,7 @@ import {
   Settings2,
   SlidersHorizontal,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -182,9 +183,11 @@ export default function App() {
   const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
   const [savingBeforeLeave, setSavingBeforeLeave] = useState(false);
 
-  // Global dialogs
+  // Global dialogs & window drag-and-drop
   const [importOpen, setImportOpen] = useState(false);
   const [importInitialText, setImportInitialText] = useState("");
+  const [windowDragActive, setWindowDragActive] = useState(false);
+  const windowDragDepthRef = useRef(0);
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [passwordSource, setPasswordSource] = useState<Source | null>(null);
   const [closeDialogOpen, setCloseDialogOpen] = useState(false);
@@ -609,6 +612,168 @@ export default function App() {
     setImportInitialText(initial);
     setImportOpen(true);
   }, []);
+
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+N, Ctrl+1..5, Ctrl+,, F5
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F5" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        void refresh();
+        return;
+      }
+
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+
+      const hasModal = Boolean(document.querySelector('[role="dialog"]'));
+      if (hasModal) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "k" && !e.shiftKey) {
+        e.preventDefault();
+        focusFileSearch();
+        return;
+      }
+      if (key === "n" && !e.shiftKey) {
+        e.preventDefault();
+        showImport();
+        return;
+      }
+      if (e.key === "," && !e.shiftKey) {
+        e.preventDefault();
+        navigateView("settings");
+        return;
+      }
+      if (!e.shiftKey) {
+        if (e.key === "1") {
+          e.preventDefault();
+          navigateView("files");
+        } else if (e.key === "2") {
+          e.preventDefault();
+          navigateView("sources");
+        } else if (e.key === "3") {
+          e.preventDefault();
+          navigateView("downloads");
+        } else if (e.key === "4") {
+          e.preventDefault();
+          navigateView("watches", { clearWatchFilter: true });
+        } else if (e.key === "5") {
+          e.preventDefault();
+          navigateView("activity");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [refresh, focusFileSearch, showImport, navigateView]);
+
+  // Global window drag-and-drop for .txt files or dragged share URLs
+  useEffect(() => {
+    const isSupportedDrag = (e: DragEvent) => {
+      const types = e.dataTransfer?.types;
+      if (!types) return false;
+      return (
+        types.includes("Files") ||
+        types.includes("text/uri-list") ||
+        types.includes("text/plain")
+      );
+    };
+
+    const resetDrag = () => {
+      windowDragDepthRef.current = 0;
+      setWindowDragActive(false);
+    };
+
+    const hasModalOpen = () =>
+      importOpen || Boolean(document.querySelector('[role="dialog"]'));
+
+    const onDragEnter = (e: DragEvent) => {
+      if (hasModalOpen() || !isSupportedDrag(e)) return;
+      e.preventDefault();
+      windowDragDepthRef.current += 1;
+      setWindowDragActive(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (hasModalOpen() || !isSupportedDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      setWindowDragActive(true);
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (windowDragDepthRef.current <= 0) return;
+      e.preventDefault();
+      windowDragDepthRef.current = Math.max(0, windowDragDepthRef.current - 1);
+      if (windowDragDepthRef.current === 0) {
+        setWindowDragActive(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      const wasActive = windowDragDepthRef.current > 0;
+      resetDrag();
+      if (hasModalOpen() || (!wasActive && !isSupportedDrag(e))) return;
+      e.preventDefault();
+
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) {
+        void (async () => {
+          const chunks: string[] = [];
+          for (const file of files) {
+            const isTextFile =
+              file.name.toLowerCase().endsWith(".txt") ||
+              file.type.startsWith("text/");
+            if (!isTextFile) {
+              toast.error(
+                `不支持的文件 “${file.name}”，请拖入 .txt 文件或分享链接`,
+              );
+              continue;
+            }
+            if (file.size > 1024 * 1024) {
+              toast.error(`文件 “${file.name}” 超过 1 MiB，已跳过`);
+              continue;
+            }
+            try {
+              const content = (await file.text()).trim();
+              if (content) chunks.push(content);
+            } catch {
+              toast.error(`无法读取文件 “${file.name}”`);
+            }
+          }
+          if (chunks.length > 0) {
+            showImport(chunks.join("\n"));
+          }
+        })();
+        return;
+      }
+
+      const uriList = (e.dataTransfer?.getData("text/uri-list") || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#"))
+        .join("\n");
+      const plain = (e.dataTransfer?.getData("text/plain") || "").trim();
+      const droppedText = (uriList || plain).trim();
+      if (droppedText) {
+        showImport(droppedText);
+      }
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+    };
+  }, [importOpen, showImport]);
 
   const handleTreeScanSource = useCallback(
     (targetSourceId: string) => {
@@ -1418,6 +1583,24 @@ export default function App() {
         open={closeDialogOpen}
         onOpenChange={setCloseDialogOpen}
       />
+
+      {windowDragActive && !importOpen && (
+        <div
+          className="window-drop-overlay"
+          aria-live="polite"
+          aria-label="拖放导入分享来源"
+        >
+          <div className="window-drop-card drop-zone-active">
+            <span className="window-drop-icon" aria-hidden="true">
+              <Upload size={26} />
+            </span>
+            <strong>松开即可导入分享来源</strong>
+            <p>
+              支持拖入 .txt 文本文件或网盘分享链接，自动识别 7 大网盘并提取密码
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
