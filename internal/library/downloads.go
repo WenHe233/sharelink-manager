@@ -19,15 +19,15 @@ import (
 )
 
 const downloadColumns = `id,source_id,source_name,node_id,name,path,directory,relative_path,partial,size,done,status,error,created,updated,key,folder_id,provider,source_url,password,version,remote_data,verification`
-const downloadSelectColumns = downloadColumns + `,retry_count,next_retry_at,retry_not_before,error_kind,pause_reason`
+const downloadSelectColumns = downloadColumns + `,retry_count,next_retry_at,retry_not_before,error_kind,pause_reason,priority,watch_id,conflict_policy`
 
 func scanDownload(row scanner) (Download, error) {
 	var d Download
-	err := row.Scan(&d.ID, &d.SourceID, &d.SourceName, &d.NodeID, &d.Name, &d.Path, &d.Directory, &d.RelativePath, &d.Partial, &d.Size, &d.Done, &d.Status, &d.Error, &d.Created, &d.Updated, &d.Key, &d.FolderID, &d.Provider, &d.SourceURL, &d.Password, &d.Version, &d.RemoteData, &d.Verification, &d.RetryCount, &d.NextRetryAt, &d.RetryNotBefore, &d.ErrorKind, &d.PauseReason)
+	err := row.Scan(&d.ID, &d.SourceID, &d.SourceName, &d.NodeID, &d.Name, &d.Path, &d.Directory, &d.RelativePath, &d.Partial, &d.Size, &d.Done, &d.Status, &d.Error, &d.Created, &d.Updated, &d.Key, &d.FolderID, &d.Provider, &d.SourceURL, &d.Password, &d.Version, &d.RemoteData, &d.Verification, &d.RetryCount, &d.NextRetryAt, &d.RetryNotBefore, &d.ErrorKind, &d.PauseReason, &d.Priority, &d.WatchID, &d.ConflictPolicy)
 	return d, err
 }
 func (s *Store) Downloads() ([]Download, error) {
-	rows, err := s.DB.Query("SELECT " + downloadSelectColumns + " FROM downloads ORDER BY created DESC,rowid DESC")
+	rows, err := s.readDB().Query("SELECT " + downloadSelectColumns + " FROM downloads ORDER BY created DESC,rowid DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func (s *Store) Downloads() ([]Download, error) {
 	return result, rows.Err()
 }
 func (s *Store) Download(id string) (Download, error) {
-	return scanDownload(s.DB.QueryRow("SELECT "+downloadSelectColumns+" FROM downloads WHERE id=?", id))
+	return scanDownload(s.readDB().QueryRow("SELECT "+downloadSelectColumns+" FROM downloads WHERE id=?", id))
 }
 
 func SafeName(name string) string {

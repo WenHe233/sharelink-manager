@@ -166,8 +166,9 @@ func TestRestartPausesTasksAndKeepsSettings(t *testing.T) {
 	settings.PathTemplate = DefaultPathTemplate
 	settings.RetryLimit = 5
 	settings.CloseBehavior = "ask"
+	settings.Density = "compact"
 	if actual != settings {
-		t.Fatalf("settings changed: %+v", actual)
+		t.Fatalf("settings changed: got=%+v want=%+v", actual, settings)
 	}
 	jobs, _ := s.Downloads()
 	if len(jobs) != 1 || jobs[0].Status != "paused" {

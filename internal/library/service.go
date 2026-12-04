@@ -404,7 +404,17 @@ func (s *Service) SaveSettings(settings Settings) error {
 	if settings.Theme != "light" && settings.Theme != "dark" && settings.Theme != "system" {
 		return errors.New("无效的主题")
 	}
-	if _, err := cloud.NewHTTP(settings.ProxyURL); err != nil {
+	if settings.Density == "" {
+		settings.Density = "compact"
+	}
+	if settings.Density != "compact" && settings.Density != "comfortable" {
+		return errors.New("无效的界面密度")
+	}
+	raw, resolved, err := s.store.marshalSettingsForStorage(settings)
+	if err != nil {
+		return err
+	}
+	if _, err := cloud.NewHTTP(resolved.ProxyURL); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(settings.DownloadDir, 0700); err != nil {
@@ -419,11 +429,7 @@ func (s *Service) SaveSettings(settings Settings) error {
 	s.mu.Lock()
 	tx, err := s.store.DB.Begin()
 	if err == nil {
-		raw, marshalErr := json.Marshal(settings)
-		err = marshalErr
-		if err == nil {
-			_, err = tx.Exec("INSERT INTO settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", string(raw))
-		}
+		_, err = tx.Exec("INSERT INTO settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", raw)
 		if err == nil && !settings.AutoRetry {
 			_, err = tx.Exec("UPDATE downloads SET status='failed',next_retry_at=0 WHERE status='retry_wait' AND retry_count>0")
 		}

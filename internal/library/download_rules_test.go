@@ -291,7 +291,7 @@ func TestDownloadRulesUpgradePreservesLegacyState(t *testing.T) {
 	var version int
 	_ = reopened.DB.QueryRow("PRAGMA user_version").Scan(&version)
 	persisted, _ := reopened.Watch(saved.ID)
-	if version != 6 || persisted.Pattern != "教程" {
-		t.Fatal("migration not idempotent")
+	if version != CurrentSchemaVersion || persisted.Pattern != "教程" {
+		t.Fatal("migration not idempotent", version, persisted.Pattern)
 	}
 }

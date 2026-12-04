@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,25 +17,64 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
-	"github.com/WenHe233/sharelink-manager/internal/mega"
+	_ "github.com/WenHe233/sharelink-manager/internal/cloud/providers"
+	"github.com/WenHe233/sharelink-manager/internal/secrets"
 )
 
+const proxyPasswordMask = "******"
+
 type Store struct {
-	DB  *sql.DB
-	Dir string
+	DB     *sql.DB // write pool (MaxOpenConns=1)
+	ReadDB *sql.DB // read-only pool (mode=ro, PRAGMA query_only=ON, MaxOpenConns=4)
+	Dir    string
+}
+
+func (s *Store) readDB() *sql.DB {
+	if s.ReadDB != nil {
+		return s.ReadDB
+	}
+	return s.DB
+}
+
+func readOnlySQLiteDSN(dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)",
+	}
+	return u.String(), nil
 }
 
 func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "library.db"))
+	dbPath := filepath.Join(dir, "library.db")
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("初始化数据库参数失败：%w", err)
+	}
+	version, err := checkSchemaVersion(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{DB: db, Dir: dir}
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+	if version < CurrentSchemaVersion {
+		_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS sources (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, root_id TEXT NOT NULL DEFAULT '',
  status TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '', files INTEGER NOT NULL DEFAULT 0,
@@ -79,35 +119,72 @@ CREATE TABLE IF NOT EXISTS watch_seen (
  watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE, node_id TEXT NOT NULL,
  key TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(watch_id,node_id)
 );`)
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("初始化数据库失败：%w", err)
+		}
+		if err = migrateSourceErrors(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if err = migrateProviders(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if err = migrateDownloadRules(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if err = migrateTransfers(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if err = migrateV7(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+
+	roDSN, err := readOnlySQLiteDSN(dbPath)
 	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("初始化数据库失败：%w", err)
-	}
-	if err = migrateSourceErrors(db); err != nil {
-		db.Close()
 		return nil, err
 	}
-	if err = migrateProviders(db); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err = migrateDownloadRules(db); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err = migrateTransfers(db); err != nil {
-		db.Close()
-		return nil, err
-	}
-	err = s.recoverDownloads()
+	readDB, err := sql.Open("sqlite", roDSN)
 	if err != nil {
 		db.Close()
+		return nil, fmt.Errorf("打开只读数据库连接池失败：%w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+	if err = readDB.Ping(); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("连接只读数据库失败：%w", err)
+	}
+	s.ReadDB = readDB
+
+	if err = s.recoverDownloads(); err != nil {
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.DB.Close() }
+func (s *Store) Close() error {
+	var firstErr error
+	if s.ReadDB != nil {
+		if err := s.ReadDB.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if s.DB != nil {
+		if err := s.DB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
 
 func errorFingerprint(value string) string {
 	sum := sha256.Sum256([]byte(value))
@@ -116,20 +193,67 @@ func errorFingerprint(value string) string {
 
 func defaultSettings() Settings {
 	home, _ := os.UserHomeDir()
-	return Settings{DownloadDir: filepath.Join(home, "Downloads", "sharelink-manager"), PathTemplate: DefaultPathTemplate, ScanHours: 6, Concurrent: 2, ScanOnStartup: true, Theme: "system", AutoRetry: true, RetryLimit: 5, CloseBehavior: "ask"}
+	return Settings{
+		DownloadDir:           filepath.Join(home, "Downloads", "sharelink-manager"),
+		PathTemplate:          DefaultPathTemplate,
+		ScanHours:             6,
+		Concurrent:            2,
+		ScanOnStartup:         true,
+		Theme:                 "system",
+		Density:               "compact",
+		SkipSingleFileConfirm: false,
+		NotifyOnComplete:      true,
+		NotifyOnWatch:         true,
+		NotifyOnError:         true,
+		LaunchAtStartup:       false,
+		AutoRetry:             true,
+		RetryLimit:            5,
+		CloseBehavior:         "ask",
+	}
 }
 
-func (s *Store) Settings() (Settings, error) {
-	var raw string
-	err := s.DB.QueryRow("SELECT value FROM settings WHERE id=1").Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return defaultSettings(), nil
+type storedSettings struct {
+	Settings
+	ProxyURLEncrypted string `json:"proxyUrlEncrypted,omitempty"`
+}
+
+func hasProxyCredentials(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
 	}
-	if err != nil {
-		return Settings{}, err
+	u, err := url.Parse(trimmed)
+	return err == nil && u.User != nil
+}
+
+// MaskProxyURL hides credentials in a proxy URL while keeping scheme, user, host, and port visible.
+func MaskProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-	settings := defaultSettings()
-	err = json.Unmarshal([]byte(raw), &settings)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User == nil {
+		return trimmed
+	}
+	user := u.User.Username()
+	var userinfo string
+	if _, hasPass := u.User.Password(); hasPass {
+		userinfo = url.User(user).String() + ":" + proxyPasswordMask
+	} else {
+		userinfo = proxyPasswordMask
+	}
+	clone := *u
+	clone.User = nil
+	withoutUser := clone.String()
+	prefix := u.Scheme + "://"
+	if strings.HasPrefix(withoutUser, prefix) {
+		return prefix + userinfo + "@" + strings.TrimPrefix(withoutUser, prefix)
+	}
+	return withoutUser
+}
+
+func normalizeLoadedSettings(settings *Settings) {
 	if settings.RetryLimit == 0 {
 		settings.RetryLimit = 5
 	}
@@ -140,34 +264,116 @@ func (s *Store) Settings() (Settings, error) {
 	if settings.Theme == "" {
 		settings.Theme = "system"
 	}
-	return settings, err
+	if settings.Density != "compact" && settings.Density != "comfortable" {
+		settings.Density = "compact"
+	}
 }
+
+// RawSettings returns persisted settings including the decrypted ProxyURL for internal network usage.
+func (s *Store) RawSettings() (Settings, error) {
+	var raw string
+	err := s.readDB().QueryRow("SELECT value FROM settings WHERE id=1").Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return defaultSettings(), nil
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+	stored := storedSettings{Settings: defaultSettings()}
+	if err = json.Unmarshal([]byte(raw), &stored); err != nil {
+		return Settings{}, err
+	}
+	if stored.ProxyURLEncrypted != "" {
+		decrypted, decErr := secrets.Unprotect(stored.ProxyURLEncrypted)
+		if decErr != nil {
+			// Keep loading settings usable even if DPAPI context changed; user can re-enter proxy.
+			stored.Settings.ProxyURL = ""
+		} else {
+			stored.Settings.ProxyURL = decrypted
+		}
+	}
+	normalizeLoadedSettings(&stored.Settings)
+	return stored.Settings, nil
+}
+
+// Settings returns UI-safe settings with any ProxyURL credentials masked.
+func (s *Store) Settings() (Settings, error) {
+	settings, err := s.RawSettings()
+	if err != nil {
+		return Settings{}, err
+	}
+	settings.ProxyURL = MaskProxyURL(settings.ProxyURL)
+	return settings, nil
+}
+
+func (s *Store) marshalSettingsForStorage(settings Settings) (string, Settings, error) {
+	existing, err := s.RawSettings()
+	if err == nil && hasProxyCredentials(existing.ProxyURL) {
+		if strings.TrimSpace(settings.ProxyURL) == MaskProxyURL(existing.ProxyURL) {
+			settings.ProxyURL = existing.ProxyURL
+		}
+	}
+	normalizeLoadedSettings(&settings)
+	stored := storedSettings{Settings: settings}
+	if hasProxyCredentials(settings.ProxyURL) {
+		encrypted, encErr := secrets.Protect(strings.TrimSpace(settings.ProxyURL))
+		if encErr != nil {
+			return "", settings, fmt.Errorf("无法加密保存代理凭据：%w", encErr)
+		}
+		stored.ProxyURLEncrypted = encrypted
+		stored.Settings.ProxyURL = ""
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		return "", settings, err
+	}
+	return string(raw), settings, nil
+}
+
 func (s *Store) SaveSettings(settings Settings) error {
-	raw, err := json.Marshal(settings)
+	raw, _, err := s.marshalSettingsForStorage(settings)
 	if err != nil {
 		return err
 	}
-	_, err = s.DB.Exec("INSERT INTO settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", string(raw))
+	_, err = s.DB.Exec("INSERT INTO settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", raw)
 	return err
 }
 
-const sourceColumns = `id,name,url,root_id,status,error,files,folders,bytes,added,last_scan,last_attempt,auto_scan,(error_key<>'' AND error_key=ignored_error),issues,provider,password`
+const sourceColumns = `id,name,url,root_id,status,error,files,folders,bytes,added,last_scan,last_attempt,auto_scan,(error_key<>'' AND error_key=ignored_error),issues,provider,password,canonical_key,failure_kind,consecutive_failures,next_auto_scan_at,tags,notes,pinned`
 
 type scanner interface{ Scan(...any) error }
 
 func scanSource(r scanner) (Source, error) {
 	var s Source
-	var raw string
-	err := r.Scan(&s.ID, &s.Name, &s.URL, &s.RootID, &s.Status, &s.Error, &s.Files, &s.Folders, &s.Bytes, &s.Added, &s.LastScan, &s.LastAttempt, &s.AutoScan, &s.ErrorIgnored, &raw, &s.Provider, &s.Password)
+	var rawIssues, rawTags string
+	err := r.Scan(
+		&s.ID, &s.Name, &s.URL, &s.RootID, &s.Status, &s.Error,
+		&s.Files, &s.Folders, &s.Bytes, &s.Added, &s.LastScan, &s.LastAttempt,
+		&s.AutoScan, &s.ErrorIgnored, &rawIssues, &s.Provider, &s.Password,
+		&s.CanonicalKey, &s.FailureKind, &s.ConsecutiveFailures, &s.NextAutoScanAt,
+		&rawTags, &s.Notes, &s.Pinned,
+	)
 	if err == nil {
 		s.HasPassword = s.Password != ""
 		s.Issues = []cloud.NodeIssue{}
-		err = json.Unmarshal([]byte(raw), &s.Issues)
+		if rawIssues != "" {
+			err = json.Unmarshal([]byte(rawIssues), &s.Issues)
+		}
+	}
+	if err == nil {
+		s.Tags = []string{}
+		if rawTags != "" {
+			_ = json.Unmarshal([]byte(rawTags), &s.Tags)
+		}
+		if s.Tags == nil {
+			s.Tags = []string{}
+		}
 	}
 	return s, err
 }
+
 func (s *Store) Sources() ([]Source, error) {
-	rows, err := s.DB.Query("SELECT " + sourceColumns + " FROM sources ORDER BY added,id")
+	rows, err := s.readDB().Query("SELECT " + sourceColumns + " FROM sources ORDER BY pinned DESC,added,id")
 	if err != nil {
 		return nil, err
 	}
@@ -182,8 +388,9 @@ func (s *Store) Sources() ([]Source, error) {
 	}
 	return result, rows.Err()
 }
+
 func (s *Store) Source(id string) (Source, error) {
-	return scanSource(s.DB.QueryRow("SELECT "+sourceColumns+" FROM sources WHERE id=?", id))
+	return scanSource(s.readDB().QueryRow("SELECT "+sourceColumns+" FROM sources WHERE id=?", id))
 }
 
 func category(name string, directory bool) string {
@@ -208,19 +415,28 @@ func (s *Store) ApplyScan(source Source, folder cloud.Folder) (int, int, int, er
 		return 0, 0, 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query("SELECT node_id,parent_id,name,path,size,key,modified,version,remote_data FROM entries WHERE source_id=?", source.ID)
+
+	var existsCount int
+	if err = tx.QueryRow("SELECT count(*) FROM sources WHERE id=?", source.ID).Scan(&existsCount); err != nil {
+		return 0, 0, 0, err
+	}
+	if existsCount == 0 {
+		return 0, 0, 0, sql.ErrNoRows
+	}
+
+	rows, err := tx.Query("SELECT node_id,parent_id,name,path,size,key,modified,version,remote_data,hash,url FROM entries WHERE source_id=?", source.ID)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	type oldNode struct {
-		parent, name, path, key, version, remote string
-		size, modified                           int64
+		parent, name, path, key, version, remote, hash, url string
+		size, modified                                      int64
 	}
 	old := map[string]oldNode{}
 	for rows.Next() {
 		var id string
 		var n oldNode
-		if err = rows.Scan(&id, &n.parent, &n.name, &n.path, &n.size, &n.key, &n.modified, &n.version, &n.remote); err != nil {
+		if err = rows.Scan(&id, &n.parent, &n.name, &n.path, &n.size, &n.key, &n.modified, &n.version, &n.remote, &n.hash, &n.url); err != nil {
 			rows.Close()
 			return 0, 0, 0, err
 		}
@@ -231,8 +447,8 @@ func (s *Store) ApplyScan(source Source, folder cloud.Folder) (int, int, int, er
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO entries(source_id,node_id,parent_id,name,path,directory,size,modified,first_seen,changed,category,key,search_text,version,remote_data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=excluded.name,path=excluded.path,directory=excluded.directory,size=excluded.size,modified=excluded.modified,changed=excluded.changed,category=excluded.category,key=excluded.key,search_text=excluded.search_text,version=excluded.version,remote_data=excluded.remote_data`)
+	stmt, err := tx.Prepare(`INSERT INTO entries(source_id,node_id,parent_id,name,path,directory,size,modified,first_seen,changed,category,key,search_text,version,remote_data,hash,url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=excluded.name,path=excluded.path,directory=excluded.directory,size=excluded.size,modified=excluded.modified,changed=excluded.changed,category=excluded.category,key=excluded.key,search_text=excluded.search_text,version=excluded.version,remote_data=excluded.remote_data,hash=excluded.hash,url=excluded.url`)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -251,7 +467,7 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 		}
 		previous, exists := old[node.ID]
 		delete(old, node.ID)
-		if exists && previous.parent == node.Parent && previous.name == node.Name && previous.path == node.Path && previous.size == node.Size && previous.key == node.Key && previous.modified == node.Modified && previous.version == node.Version && previous.remote == node.RemoteData {
+		if exists && previous.parent == node.Parent && previous.name == node.Name && previous.path == node.Path && previous.size == node.Size && previous.key == node.Key && previous.modified == node.Modified && previous.version == node.Version && previous.remote == node.RemoteData && previous.hash == node.Hash && previous.url == node.URL {
 			continue
 		}
 		if exists {
@@ -259,7 +475,7 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 		} else {
 			added++
 		}
-		_, err = stmt.Exec(source.ID, node.ID, node.Parent, node.Name, node.Path, node.Directory, node.Size, node.Modified, now, now, category(node.Name, node.Directory), node.Key, strings.ToLower(node.Name+" "+node.Path), node.Version, node.RemoteData)
+		_, err = stmt.Exec(source.ID, node.ID, node.Parent, node.Name, node.Path, node.Directory, node.Size, node.Modified, now, now, category(node.Name, node.Directory), node.Key, strings.ToLower(node.Name+" "+node.Path), node.Version, node.RemoteData, node.Hash, node.URL)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -277,6 +493,9 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 		}
 		removed++
 	}
+	if err = recomputeFolderRollupsTx(tx, source.ID); err != nil {
+		return 0, 0, 0, err
+	}
 	// Retain undecryptable nodes that still exist in the API's complete node list.
 	// Other additions and removals remain accurate even if one node stays broken.
 	err = tx.QueryRow("SELECT coalesce(sum(CASE WHEN directory=0 THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN directory=1 THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN directory=0 THEN size ELSE 0 END),0) FROM entries WHERE source_id=?", source.ID).Scan(&files, &folders, &bytes)
@@ -284,7 +503,7 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 		return 0, 0, 0, err
 	}
 	name := source.Name
-	if source.RootID == "" && strings.HasPrefix(name, "分享 ") {
+	if source.RootID == "" && strings.HasPrefix(name, "分享 ") && strings.TrimSpace(folder.Name) != "" {
 		name = folder.Name
 	}
 	status, warning, kind := "ready", "", "scan"
@@ -321,7 +540,14 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	_, err = tx.Exec("UPDATE sources SET name=?,root_id=?,status=?,error=?,error_key=?,issues=?,ignored_error=CASE WHEN ?='' THEN '' WHEN ignored_error=error_key AND error_key GLOB 'legacy:*' AND (error=? OR error=?) THEN ? ELSE ignored_error END,files=?,folders=?,bytes=?,last_scan=?,last_attempt=? WHERE id=?", name, folder.ID, status, warning, errorKey, string(issueJSON), errorKey, warning, legacyWarning, errorKey, files, folders, bytes, now, now, source.ID)
+	_, err = tx.Exec(`UPDATE sources SET name=?,root_id=?,status=?,error=?,error_key=?,issues=?,
+ignored_error=CASE WHEN ?='' THEN '' WHEN ignored_error=error_key AND error_key GLOB 'legacy:*' AND (error=? OR error=?) THEN ? ELSE ignored_error END,
+failure_kind='',consecutive_failures=0,next_auto_scan_at=0,
+files=?,folders=?,bytes=?,last_scan=?,last_attempt=? WHERE id=?`,
+		name, folder.ID, status, warning, errorKey, string(issueJSON),
+		errorKey, warning, legacyWarning, errorKey,
+		files, folders, bytes, now, now, source.ID,
+	)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -332,7 +558,7 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 	if folder.Unreadable > 0 {
 		message = fmt.Sprintf("部分索引完成：%d 个文件，%d 个文件夹；跳过 %d 个无法解密的节点。", files, folders, folder.Unreadable)
 	}
-	_, err = tx.Exec("INSERT INTO activities(source_id,source_name,kind,message,time) VALUES(?,?,?,?,?)", source.ID, name, kind, message, now)
+	_, err = tx.Exec("INSERT INTO activities(source_id,source_name,download_id,kind,message,time) VALUES(?,?,?,?,?,?)", source.ID, name, "", kind, message, now)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -340,20 +566,30 @@ ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=e
 	return added, changed, removed, err
 }
 
-const entryColumns = `e.id,e.source_id,s.name,e.node_id,e.parent_id,e.name,e.path,e.directory,e.size,e.modified,e.first_seen,e.changed,e.category,e.key,s.url,s.provider,e.version,e.remote_data`
+const entryColumns = `e.id,e.source_id,s.name,e.node_id,e.parent_id,e.name,e.path,e.directory,e.size,e.descendant_files,e.descendant_size,e.modified,e.first_seen,e.changed,e.category,e.hash,e.url,e.key,s.url,s.provider,e.version,e.remote_data`
 
 func scanEntry(row scanner) (Entry, error) {
 	var e Entry
 	var sourceURL string
-	err := row.Scan(&e.ID, &e.SourceID, &e.SourceName, &e.NodeID, &e.ParentID, &e.Name, &e.Path, &e.Directory, &e.Size, &e.Modified, &e.FirstSeen, &e.Changed, &e.Category, &e.Key, &sourceURL, &e.Provider, &e.Version, &e.RemoteData)
-	e.URL = sourceURL
-	if e.Provider != cloud.OneDrive {
-		e.URL = mega.NodeURL(sourceURL, e.NodeID, e.Directory)
+	err := row.Scan(
+		&e.ID, &e.SourceID, &e.SourceName, &e.NodeID, &e.ParentID,
+		&e.Name, &e.Path, &e.Directory, &e.Size, &e.DescendantFiles, &e.DescendantSize,
+		&e.Modified, &e.FirstSeen, &e.Changed, &e.Category, &e.Hash, &e.URL,
+		&e.Key, &sourceURL, &e.Provider, &e.Version, &e.RemoteData,
+	)
+	if err == nil && strings.TrimSpace(e.URL) == "" {
+		e.URL = cloud.DefaultRegistry.NodeURL(e.Provider, sourceURL, cloud.Node{
+			ID:        e.NodeID,
+			Name:      e.Name,
+			Path:      e.Path,
+			Directory: e.Directory,
+		})
 	}
 	return e, err
 }
+
 func (s *Store) Entry(id int64) (Entry, error) {
-	return scanEntry(s.DB.QueryRow("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.id=?", id))
+	return scanEntry(s.readDB().QueryRow("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.id=?", id))
 }
 
 func (s *Store) Search(o SearchOptions) (SearchResult, error) {
@@ -394,7 +630,7 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 	}
 	clause := strings.Join(where, " AND ")
 	result := SearchResult{Entries: []Entry{}}
-	if err := s.DB.QueryRow("SELECT count(*) FROM entries e WHERE "+clause, args...).Scan(&result.Total); err != nil {
+	if err := s.readDB().QueryRow("SELECT count(*) FROM entries e JOIN sources s ON s.id=e.source_id WHERE "+clause, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
 	order := "e.directory DESC,e.name COLLATE NOCASE,e.id"
@@ -405,6 +641,8 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 		order = "e.size DESC,e.id"
 	case "modified":
 		order = "e.modified DESC,e.id"
+	case "changed":
+		order = "e.changed DESC,e.id DESC"
 	case "name-desc":
 		order = "e.directory DESC,e.name COLLATE NOCASE DESC,e.id"
 	}
@@ -415,7 +653,7 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 		o.Offset = 0
 	}
 	args = append(args, o.Limit, o.Offset)
-	rows, err := s.DB.Query("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE "+clause+" ORDER BY "+order+" LIMIT ? OFFSET ?", args...)
+	rows, err := s.readDB().Query("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE "+clause+" ORDER BY "+order+" LIMIT ? OFFSET ?", args...)
 	if err != nil {
 		return result, err
 	}
@@ -431,7 +669,7 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 }
 
 func (s *Store) Descendants(entry Entry) ([]Entry, error) {
-	rows, err := s.DB.Query(`WITH RECURSIVE tree(node_id) AS (SELECT ? UNION SELECT e.node_id FROM entries e JOIN tree t ON e.parent_id=t.node_id WHERE e.source_id=?) SELECT `+entryColumns+` FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.source_id=? AND e.directory=0 AND e.node_id IN (SELECT node_id FROM tree) ORDER BY e.path`, entry.NodeID, entry.SourceID, entry.SourceID)
+	rows, err := s.readDB().Query(`WITH RECURSIVE tree(node_id) AS (SELECT ? UNION SELECT e.node_id FROM entries e JOIN tree t ON e.parent_id=t.node_id WHERE e.source_id=?) SELECT `+entryColumns+` FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.source_id=? AND e.directory=0 AND e.node_id IN (SELECT node_id FROM tree) ORDER BY e.path`, entry.NodeID, entry.SourceID, entry.SourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -449,23 +687,29 @@ func (s *Store) Descendants(entry Entry) ([]Entry, error) {
 
 func (s *Store) Stats() (Stats, error) {
 	var result Stats
-	err := s.DB.QueryRow("SELECT coalesce(sum(files),0),coalesce(sum(folders),0),coalesce(sum(bytes),0),count(*),coalesce(max(last_scan),0) FROM sources").Scan(&result.Files, &result.Folders, &result.Bytes, &result.Sources, &result.LastScan)
+	err := s.readDB().QueryRow("SELECT coalesce(sum(files),0),coalesce(sum(folders),0),coalesce(sum(bytes),0),count(*),coalesce(max(last_scan),0) FROM sources").Scan(&result.Files, &result.Folders, &result.Bytes, &result.Sources, &result.LastScan)
 	if err != nil {
 		return result, err
 	}
-	err = s.DB.QueryRow("SELECT count(*) FROM downloads WHERE status='completed'").Scan(&result.Completed)
+	err = s.readDB().QueryRow("SELECT count(*) FROM downloads WHERE status='completed'").Scan(&result.Completed)
 	return result, err
 }
+
 func (s *Store) Activity(sourceID, sourceName, kind, message string) error {
-	_, err := s.DB.Exec("INSERT INTO activities(source_id,source_name,kind,message,time) VALUES(?,?,?,?,?)", sourceID, sourceName, kind, message, time.Now().Unix())
+	return s.ActivityWithDownload(sourceID, sourceName, "", kind, message)
+}
+
+func (s *Store) ActivityWithDownload(sourceID, sourceName, downloadID, kind, message string) error {
+	_, err := s.DB.Exec("INSERT INTO activities(source_id,source_name,download_id,kind,message,time) VALUES(?,?,?,?,?,?)", sourceID, sourceName, downloadID, kind, message, time.Now().Unix())
 	if err != nil {
 		return err
 	}
 	_, err = s.DB.Exec("DELETE FROM activities WHERE id NOT IN (SELECT id FROM activities ORDER BY id DESC LIMIT 2000)")
 	return err
 }
+
 func (s *Store) Activities() ([]Activity, error) {
-	rows, err := s.DB.Query("SELECT id,source_id,source_name,kind,message,time FROM activities ORDER BY id DESC LIMIT 100")
+	rows, err := s.readDB().Query("SELECT id,source_id,source_name,download_id,kind,message,time FROM activities ORDER BY id DESC LIMIT 100")
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +717,7 @@ func (s *Store) Activities() ([]Activity, error) {
 	result := []Activity{}
 	for rows.Next() {
 		var a Activity
-		if err = rows.Scan(&a.ID, &a.SourceID, &a.SourceName, &a.Kind, &a.Message, &a.Time); err != nil {
+		if err = rows.Scan(&a.ID, &a.SourceID, &a.SourceName, &a.DownloadID, &a.Kind, &a.Message, &a.Time); err != nil {
 			return nil, err
 		}
 		result = append(result, a)

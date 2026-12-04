@@ -2,6 +2,7 @@ package library
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,16 +13,26 @@ import (
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
 )
 
-const watchColumns = `w.id,w.source_id,s.name,w.node_id,w.path,w.download_dir,w.interval_minutes,w.enabled,w.include_existing,w.initialized,w.last_check,w.last_attempt,w.last_added,w.total_added,w.error,w.name,w.pattern,w.use_regex,w.match_target,w.path_template`
+const watchColumns = `w.id,w.source_id,s.name,w.node_id,w.path,w.download_dir,w.interval_minutes,w.enabled,w.include_existing,w.initialized,w.last_check,w.last_attempt,w.last_added,w.total_added,w.error,w.name,w.pattern,w.use_regex,w.match_target,w.path_template,w.exclude_pattern,w.min_size,w.max_size,w.categories`
 
 func scanWatch(row scanner) (Watch, error) {
 	var w Watch
-	err := row.Scan(&w.ID, &w.SourceID, &w.SourceName, &w.NodeID, &w.Path, &w.DownloadDir, &w.IntervalMinutes, &w.Enabled, &w.IncludeExisting, &w.Initialized, &w.LastCheck, &w.LastAttempt, &w.LastAdded, &w.TotalAdded, &w.Error, &w.Name, &w.Pattern, &w.UseRegex, &w.MatchTarget, &w.PathTemplate)
+	var rawCategories string
+	err := row.Scan(&w.ID, &w.SourceID, &w.SourceName, &w.NodeID, &w.Path, &w.DownloadDir, &w.IntervalMinutes, &w.Enabled, &w.IncludeExisting, &w.Initialized, &w.LastCheck, &w.LastAttempt, &w.LastAdded, &w.TotalAdded, &w.Error, &w.Name, &w.Pattern, &w.UseRegex, &w.MatchTarget, &w.PathTemplate, &w.ExcludePattern, &w.MinSize, &w.MaxSize, &rawCategories)
+	if err == nil {
+		w.Categories = []string{}
+		if rawCategories != "" {
+			_ = json.Unmarshal([]byte(rawCategories), &w.Categories)
+		}
+		if w.Categories == nil {
+			w.Categories = []string{}
+		}
+	}
 	return w, err
 }
 
 func (s *Store) Watches() ([]Watch, error) {
-	rows, err := s.DB.Query("SELECT " + watchColumns + " FROM watches w JOIN sources s ON s.id=w.source_id ORDER BY w.rowid")
+	rows, err := s.readDB().Query("SELECT " + watchColumns + " FROM watches w JOIN sources s ON s.id=w.source_id ORDER BY w.rowid")
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +48,7 @@ func (s *Store) Watches() ([]Watch, error) {
 	return result, rows.Err()
 }
 func (s *Store) Watch(id string) (Watch, error) {
-	return scanWatch(s.DB.QueryRow("SELECT "+watchColumns+" FROM watches w JOIN sources s ON s.id=w.source_id WHERE w.id=?", id))
+	return scanWatch(s.readDB().QueryRow("SELECT "+watchColumns+" FROM watches w JOIN sources s ON s.id=w.source_id WHERE w.id=?", id))
 }
 
 func (s *Service) ListDirectories(sourceID, parentID string) ([]Directory, error) {

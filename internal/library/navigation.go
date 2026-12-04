@@ -23,7 +23,7 @@ func (s *Store) DirectoryPath(sourceID, nodeID string) ([]Directory, error) {
 		}
 		seen[nodeID] = true
 		var d Directory
-		err = s.DB.QueryRow("SELECT node_id,name,path,parent_id FROM entries WHERE source_id=? AND node_id=? AND directory=1", sourceID, nodeID).Scan(&d.ID, &d.Name, &d.Path, &d.ParentID)
+		err = s.readDB().QueryRow("SELECT node_id,name,path,parent_id FROM entries WHERE source_id=? AND node_id=? AND directory=1", sourceID, nodeID).Scan(&d.ID, &d.Name, &d.Path, &d.ParentID)
 		if err != nil {
 			return nil, errors.New("目录已不存在，请返回来源根目录")
 		}
