@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Loader2, MonitorDown, LogOut } from "lucide-react";
-import { call, type Snapshot } from "@/lib/api";
+import { api, type Snapshot } from "@/lib/api";
 import { errorText } from "@/lib/utils";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -8,32 +8,47 @@ import { Button } from "@/components/ui/button";
 export function CloseDialog({
   snapshot,
   refresh,
+  open: controlledOpen,
+  onOpenChange,
 }: {
   snapshot: Snapshot | null;
   refresh: () => Promise<void>;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
   const [remember, setRemember] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(
-    () =>
-      window.runtime?.EventsOn("window:close-request", () => {
-        setError("");
-        setOpen(true);
-        void refresh();
-      }),
-    [refresh],
-  );
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (isControlled) onOpenChange?.(next);
+    else setInternalOpen(next);
+  };
+
   useEffect(() => {
-    if (snapshot?.desktop.closeRequested) setOpen(true);
+    if (isControlled) return;
+    return api.subscribe("window:close-request", () => {
+      setError("");
+      setInternalOpen(true);
+      void refresh();
+    });
+  }, [isControlled, refresh]);
+
+  useEffect(() => {
+    if (snapshot?.desktop.closeRequested) {
+      setError("");
+      setOpen(true);
+    }
   }, [snapshot?.desktop.closeRequested]);
+
   const choose = async (action: "tray" | "exit" | "cancel") => {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await call("ResolveClose", action, remember);
+      await api.resolveClose(action, remember);
       setOpen(false);
       if (action !== "exit") await refresh();
     } catch (e) {

@@ -1,187 +1,818 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Activity,
   ArrowDownToLine,
   ArrowUpRight,
-  ChevronRight,
+  CircleAlert,
   CircleHelp,
-  Cloud,
-  Database,
-  FolderClosed,
+  DatabaseBackup,
   Folders,
+  Keyboard,
   LayoutGrid,
   Link2,
   Loader2,
   Plus,
+  Radio,
+  Save,
   Search,
   Settings2,
+  SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { ErrorPanel } from "@/components/common";
-import { call, type ImportResult, type Snapshot } from "@/lib/api";
-import { errorText } from "@/lib/utils";
+import { useGlobalContextMenuGuard } from "@/components/ui/context-menu";
+import { applyDensity, type Density } from "@/components/ui/density-toggle";
+import {
+  ErrorPanel,
+  PROVIDER_ORDER,
+  ProviderBadge,
+} from "@/components/common";
 import { DirectoryTree } from "@/components/directory-tree";
 import { FilesView } from "@/components/files-view";
-import { SourcesView } from "@/components/sources-view";
-import { DownloadsView } from "@/components/downloads-view";
 import { CloseDialog } from "@/components/close-dialog";
-import { ActivityView, SettingsView } from "@/components/settings-view";
+import type { WatchTarget } from "@/components/watch-dialog";
+import {
+  api,
+  type DownloadProgressItem,
+  type DownloadProgressPayload,
+  type ProviderInfo,
+  type Snapshot,
+  type Source,
+  type Theme,
+} from "@/lib/api";
+import { bytes, errorText } from "@/lib/utils";
 
-type View = "files" | "sources" | "downloads" | "activity" | "settings";
-const nav = [
+const SourcesView = lazy(() =>
+  import("@/components/sources-view").then((m) => ({ default: m.SourcesView })),
+);
+const DownloadsView = lazy(() =>
+  import("@/components/downloads-view").then((m) => ({
+    default: m.DownloadsView,
+  })),
+);
+const WatchesView = lazy(() =>
+  import("@/components/watches-view").then((m) => ({ default: m.WatchesView })),
+);
+const ActivityView = lazy(() =>
+  import("@/components/activity-view").then((m) => ({
+    default: m.ActivityView,
+  })),
+);
+const SettingsView = lazy(() =>
+  import("@/components/settings-view").then((m) => ({
+    default: m.SettingsView,
+  })),
+);
+const ImportDialog = lazy(() =>
+  import("@/components/import-dialog").then((m) => ({
+    default: m.ImportDialog,
+  })),
+);
+const DuplicatesDialog = lazy(() =>
+  import("@/components/duplicates-dialog").then((m) => ({
+    default: m.DuplicatesDialog,
+  })),
+);
+const WatchDialog = lazy(() =>
+  import("@/components/watch-dialog").then((m) => ({ default: m.WatchDialog })),
+);
+const SourcePasswordDialog = lazy(() =>
+  import("@/components/source-password-dialog").then((m) => ({
+    default: m.SourcePasswordDialog,
+  })),
+);
+
+type View =
+  | "files"
+  | "sources"
+  | "downloads"
+  | "watches"
+  | "activity"
+  | "settings";
+
+const MIN_SIDEBAR_WIDTH = 190;
+const MAX_SIDEBAR_WIDTH = 340;
+const DEFAULT_SIDEBAR_WIDTH = 232;
+const VISIBLE_FALLBACK_MS = 30_000;
+const CHANGE_DEBOUNCE_MS = 200;
+
+const ACTIVE_DOWNLOAD_STATUSES = new Set([
+  "queued",
+  "downloading",
+  "verifying",
+  "paused",
+  "retry_wait",
+]);
+
+const NAV_ITEMS = [
   { id: "files", label: "全部文件", icon: LayoutGrid },
   { id: "sources", label: "分享来源", icon: Link2 },
   { id: "downloads", label: "下载队列", icon: ArrowDownToLine },
+  { id: "watches", label: "目录监控", icon: Radio },
   { id: "activity", label: "活动记录", icon: Activity },
 ] as const;
 
+function clampSidebarWidth(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_SIDEBAR_WIDTH;
+  return Math.min(
+    MAX_SIDEBAR_WIDTH,
+    Math.max(MIN_SIDEBAR_WIDTH, Math.round(value)),
+  );
+}
+
 export default function App() {
+  useGlobalContextMenuGuard(true);
+
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [error, setError] = useState("");
   const [view, setView] = useState<View>("files");
   const [sourceId, setSourceId] = useState("");
   const [folderId, setFolderId] = useState("");
   const [fileReset, setFileReset] = useState(0);
+
+  // Watch view filter context
+  const [watchFilterSourceId, setWatchFilterSourceId] = useState("");
+  const [watchFilterNodeId, setWatchFilterNodeId] = useState("");
+  const [quickWatchTarget, setQuickWatchTarget] = useState<WatchTarget | null>(
+    null,
+  );
+
+  // Appearance & resizable sidebar
+  const [sidebarWidth, setSidebarWidth] = useState<number>(
+    DEFAULT_SIDEBAR_WIDTH,
+  );
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const sidebarWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  const [density, setDensity] = useState<Density>(() => {
+    applyDensity("compact");
+    return "compact";
+  });
+  const [theme, setTheme] = useState<Theme>("system");
+  const densityPendingRef = useRef(0);
+  const themePendingRef = useRef(0);
+  const lastServerDensityRef = useRef<Density | null>(null);
+  const lastServerThemeRef = useRef<Theme | null>(null);
+
+  // Live download speed (patched from downloads:progress without full snapshot refresh)
+  const [liveSpeed, setLiveSpeed] = useState<number | null>(null);
+
+  // Settings unsaved-changes guard
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const settingsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
+  const [savingBeforeLeave, setSavingBeforeLeave] = useState(false);
+
+  // Global dialogs
   const [importOpen, setImportOpen] = useState(false);
+  const [importInitialText, setImportInitialText] = useState("");
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
+  const [passwordSource, setPasswordSource] = useState<Source | null>(null);
+  const [closeDialogOpen, setCloseDialogOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
   const [licenses, setLicenses] = useState("");
-  const [text, setText] = useState("");
-  const [name, setName] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [importErrors, setImportErrors] = useState<string[]>([]);
-  const updating = useRef(false);
+
+  // Event-driven refresh coordination
+  const updatingRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const syncAppearanceFromSnapshot = useCallback((next: Snapshot) => {
+    const serverDensity = next.settings.density || "compact";
+    if (
+      lastServerDensityRef.current !== serverDensity &&
+      densityPendingRef.current === 0
+    ) {
+      lastServerDensityRef.current = serverDensity;
+      setDensity(serverDensity);
+      applyDensity(serverDensity);
+    }
+
+    const serverTheme = next.settings.theme || "system";
+    if (
+      lastServerThemeRef.current !== serverTheme &&
+      themePendingRef.current === 0
+    ) {
+      lastServerThemeRef.current = serverTheme;
+      setTheme(serverTheme);
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
-    if (updating.current) return;
-    updating.current = true;
+    if (updatingRef.current) {
+      pendingRefreshRef.current = true;
+      return;
+    }
+    updatingRef.current = true;
     try {
-      setSnapshot(await call<Snapshot>("GetSnapshot"));
+      const next = await api.getSnapshot();
+      setSnapshot(next);
       setError("");
+      syncAppearanceFromSnapshot(next);
+      if (next.desktop.closeRequested) {
+        setCloseDialogOpen(true);
+      }
+      if (!next.downloads.some((d) => d.status === "downloading")) {
+        setLiveSpeed(0);
+      }
     } catch (e) {
       setError(errorText(e));
     } finally {
-      updating.current = false;
+      updatingRef.current = false;
+      if (pendingRefreshRef.current) {
+        pendingRefreshRef.current = false;
+        void refresh();
+      }
     }
-  }, []);
-  useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), 1500);
-    return () => clearInterval(timer);
+  }, [syncAppearanceFromSnapshot]);
+
+  const scheduleRefresh = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      void refresh();
+    }, CHANGE_DEBOUNCE_MS);
   }, [refresh]);
+
+  // Initial hydration: snapshot + window state + providers in parallel
   useEffect(() => {
-    const theme = snapshot?.settings.theme || "system";
+    let active = true;
+    const hydrate = async () => {
+      const [snapRes, wsRes, provRes] = await Promise.allSettled([
+        api.getSnapshot(),
+        api.getWindowState(),
+        api.listProviders(),
+      ]);
+      if (!active) return;
+
+      if (wsRes.status === "fulfilled" && wsRes.value) {
+        const ws = wsRes.value;
+        const clamped = clampSidebarWidth(ws.sidebarWidth);
+        sidebarWidthRef.current = clamped;
+        setSidebarWidth(clamped);
+        if (snapRes.status !== "fulfilled") {
+          if (ws.theme) setTheme(ws.theme);
+          if (ws.density) {
+            setDensity(ws.density);
+            applyDensity(ws.density);
+          }
+        }
+      }
+
+      if (provRes.status === "fulfilled" && provRes.value?.length) {
+        setProviders(provRes.value);
+      }
+
+      if (snapRes.status === "fulfilled") {
+        const snap = snapRes.value;
+        setSnapshot(snap);
+        setError("");
+        const resolvedDensity =
+          snap.settings.density ||
+          (wsRes.status === "fulfilled" ? wsRes.value?.density : undefined) ||
+          "compact";
+        lastServerDensityRef.current = resolvedDensity;
+        setDensity(resolvedDensity);
+        applyDensity(resolvedDensity);
+
+        const resolvedTheme =
+          snap.settings.theme ||
+          (wsRes.status === "fulfilled" ? wsRes.value?.theme : undefined) ||
+          "system";
+        lastServerThemeRef.current = resolvedTheme;
+        setTheme(resolvedTheme);
+
+        if (snap.desktop.closeRequested) {
+          setCloseDialogOpen(true);
+        }
+      } else {
+        setError(errorText(snapRes.reason));
+      }
+    };
+    void hydrate();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Event-driven backend sync (Wails runtime.EventsOn or --serve SSE)
+  useEffect(() => {
+    const unsubProgress = api.subscribe(
+      "downloads:progress",
+      (payload: DownloadProgressPayload) => {
+        if (!payload) return;
+        setLiveSpeed(payload.totalSpeed ?? 0);
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const byId = new Map<string, DownloadProgressItem>();
+          for (const item of payload.items || []) {
+            byId.set(item.id, item);
+          }
+          let changed = false;
+          const nextDownloads = prev.downloads.map((d) => {
+            const live = byId.get(d.id);
+            if (live) {
+              const nextSize = live.size > 0 ? live.size : d.size;
+              const nextStatus = live.status || d.status;
+              if (
+                d.done === live.done &&
+                d.size === nextSize &&
+                d.speed === live.speed &&
+                d.status === nextStatus &&
+                d.verifyDone === live.verifyDone &&
+                d.verifyTotal === live.verifyTotal
+              ) {
+                return d;
+              }
+              changed = true;
+              return {
+                ...d,
+                done: live.done,
+                size: nextSize,
+                speed: live.speed,
+                status: nextStatus,
+                verifyDone: live.verifyDone,
+                verifyTotal: live.verifyTotal,
+              };
+            }
+            if (d.speed !== 0) {
+              changed = true;
+              return { ...d, speed: 0 };
+            }
+            return d;
+          });
+          if (!changed) return prev;
+          return { ...prev, downloads: nextDownloads };
+        });
+      },
+    );
+
+    const unsubDownloads = api.subscribe("downloads:changed", scheduleRefresh);
+    const unsubSources = api.subscribe("sources:changed", scheduleRefresh);
+    const unsubWatches = api.subscribe("watches:changed", scheduleRefresh);
+    const unsubActivities = api.subscribe(
+      "activities:changed",
+      scheduleRefresh,
+    );
+    const unsubClose = api.subscribe("window:close-request", () => {
+      setCloseDialogOpen(true);
+      void refresh();
+    });
+
+    return () => {
+      unsubProgress();
+      unsubDownloads();
+      unsubSources();
+      unsubWatches();
+      unsubActivities();
+      unsubClose();
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [refresh, scheduleRefresh]);
+
+  // Refresh once when window becomes visible + gentle 30s fallback ONLY while visible (zero polling in tray)
+  useEffect(() => {
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+
+    const startFallback = () => {
+      if (fallbackTimer) return;
+      fallbackTimer = setInterval(() => {
+        if (document.visibilityState === "visible") {
+          void refresh();
+        }
+      }, VISIBLE_FALLBACK_MS);
+    };
+
+    const stopFallback = () => {
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    if (document.visibilityState === "visible") {
+      startFallback();
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+        startFallback();
+      } else {
+        stopFallback();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopFallback();
+    };
+  }, [refresh]);
+
+  // Keep DOM density attribute synchronized
+  useEffect(() => {
+    applyDensity(density);
+  }, [density]);
+
+  // Keep DOM .dark class and native Wails window titlebar theme synchronized
+  useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const update = () => {
       const dark = theme === "dark" || (theme === "system" && media.matches);
       document.documentElement.classList.toggle("dark", dark);
-      if (window.go)
-        void call("SetWindowTheme", dark ? "dark" : "light").catch((e) =>
-          toast.error(errorText(e)),
-        );
+      if (window.go) {
+        void api.setWindowTheme(dark ? "dark" : "light").catch((e) => {
+          toast.error(errorText(e));
+        });
+      }
     };
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
-  }, [snapshot?.settings.theme]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
+  }, [theme]);
+
+  // Instant density handler (optimistic + persisted)
+  const handleDensityChange = useCallback(
+    (next: Density) => {
+      const prev = density;
+      if (next === prev) return;
+      densityPendingRef.current += 1;
+      lastServerDensityRef.current = next;
+      setDensity(next);
+      applyDensity(next);
+      setSnapshot((curr) =>
+        curr
+          ? { ...curr, settings: { ...curr.settings, density: next } }
+          : curr,
+      );
+      void api
+        .setDensity(next)
+        .catch((e) => {
+          lastServerDensityRef.current = prev;
+          setDensity(prev);
+          applyDensity(prev);
+          setSnapshot((curr) =>
+            curr
+              ? { ...curr, settings: { ...curr.settings, density: prev } }
+              : curr,
+          );
+          toast.error(errorText(e));
+        })
+        .finally(() => {
+          densityPendingRef.current = Math.max(
+            0,
+            densityPendingRef.current - 1,
+          );
+        });
+    },
+    [density],
+  );
+
+  // Instant theme handler (optimistic + persisted)
+  const handleThemeChange = useCallback(
+    (next: Theme) => {
+      const prev = theme;
+      if (next === prev) return;
+      themePendingRef.current += 1;
+      lastServerThemeRef.current = next;
+      setTheme(next);
+      setSnapshot((curr) =>
+        curr ? { ...curr, settings: { ...curr.settings, theme: next } } : curr,
+      );
+      void api
+        .setTheme(next)
+        .catch((e) => {
+          lastServerThemeRef.current = prev;
+          setTheme(prev);
+          setSnapshot((curr) =>
+            curr
+              ? { ...curr, settings: { ...curr.settings, theme: prev } }
+              : curr,
+          );
+          toast.error(errorText(e));
+        })
+        .finally(() => {
+          themePendingRef.current = Math.max(0, themePendingRef.current - 1);
+        });
+    },
+    [theme],
+  );
+
+  // Settings dirty-state navigation guard
+  const guardNavigation = useCallback(
+    (action: () => void) => {
+      if (view === "settings" && settingsDirty) {
+        setPendingNav(() => action);
+        return;
+      }
+      action();
+    },
+    [view, settingsDirty],
+  );
+
+  const navigateView = useCallback(
+    (
+      next: View,
+      options?: { resetFilesToRoot?: boolean; clearWatchFilter?: boolean },
+    ) => {
+      guardNavigation(() => {
+        if (next === "files") {
+          if (view === "files" && options?.resetFilesToRoot && sourceId) {
+            setSourceId("");
+            setFolderId("");
+          }
+          setView("files");
+          return;
+        }
+        if (next === "watches" && options?.clearWatchFilter) {
+          setWatchFilterSourceId("");
+          setWatchFilterNodeId("");
+        }
+        setView(next);
+      });
+    },
+    [guardNavigation, view, sourceId],
+  );
+
+  const selectLocation = useCallback(
+    (id: string, nodeId = "") => {
+      guardNavigation(() => {
+        setSourceId(id);
+        setFolderId(nodeId);
         setView("files");
-        setTimeout(
-          () =>
-            document.querySelector<HTMLInputElement>("#file-search")?.focus(),
-          50,
-        );
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        setImportOpen(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+      });
+    },
+    [guardNavigation],
+  );
+
+  const browseSource = useCallback(
+    (id: string, nodeId = "") => {
+      guardNavigation(() => {
+        setSourceId(id);
+        setFolderId(nodeId);
+        setView("files");
+        setFileReset((n) => n + 1);
+      });
+    },
+    [guardNavigation],
+  );
+
+  const navigateToWatches = useCallback(
+    (targetSourceId = "", targetNodeId = "") => {
+      guardNavigation(() => {
+        setWatchFilterSourceId(targetSourceId);
+        setWatchFilterNodeId(targetNodeId);
+        setView("watches");
+      });
+    },
+    [guardNavigation],
+  );
+
+  const focusFileSearch = useCallback(() => {
+    guardNavigation(() => {
+      setView("files");
+      setTimeout(() => {
+        const input = document.querySelector<HTMLInputElement>("#file-search");
+        input?.focus();
+        input?.select();
+      }, 40);
+    });
+  }, [guardNavigation]);
+
+  const showImport = useCallback((initial = "") => {
+    setImportInitialText(initial);
+    setImportOpen(true);
   }, []);
 
-  const navigate = (next: View) => {
-    setView(next);
-    if (next === "files") {
-      setSourceId("");
-      setFolderId("");
-      setFileReset((n) => n + 1);
+  const handleTreeScanSource = useCallback(
+    (targetSourceId: string) => {
+      const targetName =
+        snapshot?.sources.find((s) => s.id === targetSourceId)?.name || "来源";
+      void api
+        .scanSource(targetSourceId)
+        .then(async () => {
+          toast.success(`已开始扫描 “${targetName}”`);
+          await refresh();
+        })
+        .catch((e) => toast.error(errorText(e)));
+    },
+    [snapshot?.sources, refresh],
+  );
+
+  const handleTreeWatchTarget = useCallback(
+    (target: WatchTarget) => {
+      const alreadyMonitored = snapshot?.watches.some(
+        (w) => w.sourceId === target.sourceId && w.nodeId === target.nodeId,
+      );
+      if (alreadyMonitored) {
+        navigateToWatches(target.sourceId, target.nodeId);
+      } else {
+        setQuickWatchTarget(target);
+      }
+    },
+    [snapshot?.watches, navigateToWatches],
+  );
+
+  const handleQuickToggleSkipConfirm = useCallback(
+    async (skip: boolean) => {
+      if (!snapshot) return;
+      const prev = snapshot.settings.skipSingleFileConfirm;
+      setSnapshot((curr) =>
+        curr
+          ? {
+              ...curr,
+              settings: { ...curr.settings, skipSingleFileConfirm: skip },
+            }
+          : curr,
+      );
+      try {
+        await api.saveSettings({
+          ...snapshot.settings,
+          skipSingleFileConfirm: skip,
+        });
+        await refresh();
+      } catch (e) {
+        setSnapshot((curr) =>
+          curr
+            ? {
+                ...curr,
+                settings: { ...curr.settings, skipSingleFileConfirm: prev },
+              }
+            : curr,
+        );
+        toast.error(errorText(e));
+      }
+    },
+    [snapshot, refresh],
+  );
+
+  // Sidebar drag resize handlers
+  const handleResizerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth: sidebarWidthRef.current,
+    };
+    setResizingSidebar(true);
+  };
+
+  const handleResizerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const next = clampSidebarWidth(drag.startWidth + (e.clientX - drag.startX));
+    if (next !== sidebarWidthRef.current) {
+      sidebarWidthRef.current = next;
+      setSidebarWidth(next);
     }
   };
-  const selectLocation = (id: string, nodeId = "") => {
-    setSourceId(id);
-    setFolderId(nodeId);
-    setView("files");
-  };
-  const browseSource = (id: string, nodeId = "") => {
-    selectLocation(id, nodeId);
-    setFileReset((n) => n + 1);
-  };
-  const showImport = () => {
-    setImportErrors([]);
-    setImportOpen(true);
-  };
-  const handleImportResult = (result: ImportResult) => {
-    if (result.added) {
-      toast.success(`已添加 ${result.added} 个来源，正在读取目录`);
-      void refresh();
+
+  const finishSidebarResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    resizeDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (result.duplicates) toast.info(`已跳过 ${result.duplicates} 个重复来源`);
-    setImportErrors(result.errors || []);
-    if (!result.errors?.length && (result.added || result.duplicates)) {
-      setImportOpen(false);
-      setText("");
-      setName("");
-      setView("sources");
-    }
+    setResizingSidebar(false);
+    void api.setSidebarWidth(sidebarWidthRef.current).catch(() => {});
   };
-  const importSources = async () => {
-    setImporting(true);
-    setImportErrors([]);
+
+  const resetSidebarWidth = () => {
+    sidebarWidthRef.current = DEFAULT_SIDEBAR_WIDTH;
+    setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+    void api.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH).catch(() => {});
+  };
+
+  const handleResizerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    let next: number | null = null;
+    if (e.key === "ArrowLeft") next = sidebarWidthRef.current - 12;
+    else if (e.key === "ArrowRight") next = sidebarWidthRef.current + 12;
+    else if (e.key === "Home") next = MIN_SIDEBAR_WIDTH;
+    else if (e.key === "End") next = MAX_SIDEBAR_WIDTH;
+    else if (e.key === "Enter" || e.key === " ") next = DEFAULT_SIDEBAR_WIDTH;
+    if (next === null) return;
+    e.preventDefault();
+    const clamped = clampSidebarWidth(next);
+    sidebarWidthRef.current = clamped;
+    setSidebarWidth(clamped);
+    void api.setSidebarWidth(clamped).catch(() => {});
+  };
+
+  // Unsaved Settings dialog actions
+  const handleSaveAndLeave = async () => {
+    if (!pendingNav || savingBeforeLeave) return;
+    setSavingBeforeLeave(true);
     try {
-      handleImportResult(await call<ImportResult>("ImportSources", text, name));
-    } catch (e) {
-      setImportErrors([errorText(e)]);
+      const ok = await settingsSaveRef.current?.();
+      if (ok) {
+        const nextAction = pendingNav;
+        setSettingsDirty(false);
+        setPendingNav(null);
+        nextAction();
+      }
     } finally {
-      setImporting(false);
+      setSavingBeforeLeave(false);
     }
   };
-  const importFile = async () => {
-    setImporting(true);
-    try {
-      handleImportResult(await call<ImportResult>("ImportSourceFile"));
-    } catch (e) {
-      toast.error(errorText(e));
-    } finally {
-      setImporting(false);
-    }
+
+  const handleDiscardAndLeave = () => {
+    if (!pendingNav || savingBeforeLeave) return;
+    const nextAction = pendingNav;
+    setSettingsDirty(false);
+    setPendingNav(null);
+    nextAction();
   };
-  const activeCount =
-    snapshot?.downloads.filter((d) =>
-      ["queued", "downloading", "verifying", "paused", "retry_wait"].includes(
-        d.status,
-      ),
-    ).length || 0;
-  const scanning = snapshot?.sources.some((s) => s.status === "scanning");
-  const activeName =
-    sourceId && view === "files"
-      ? snapshot?.sources.find((s) => s.id === sourceId)?.name
-      : "";
-  const title =
-    activeName ||
-    (view === "settings" ? "偏好设置" : nav.find((n) => n.id === view)?.label);
+
+  // Live sidebar metrics
+  const sidebarMetrics = useMemo(() => {
+    const sources = snapshot?.sources || [];
+    const downloads = snapshot?.downloads || [];
+    const watches = snapshot?.watches || [];
+
+    const sourcesCount = sources.length;
+    const hasSourceError = sources.some(
+      (s) =>
+        !s.errorIgnored &&
+        (s.status === "error" ||
+          s.failureKind === "auth" ||
+          s.failureKind === "missing"),
+    );
+
+    let activeDownloads = 0;
+    let snapshotSpeed = 0;
+    for (const d of downloads) {
+      if (ACTIVE_DOWNLOAD_STATUSES.has(d.status)) activeDownloads++;
+      if (d.status === "downloading") snapshotSpeed += d.speed || 0;
+    }
+
+    let activeWatches = 0;
+    let hasWatchError = false;
+    for (const w of watches) {
+      if (w.enabled) {
+        activeWatches++;
+        if (w.error) hasWatchError = true;
+      }
+    }
+
+    return {
+      sourcesCount,
+      hasSourceError,
+      activeDownloads,
+      speed: liveSpeed ?? snapshotSpeed,
+      activeWatches,
+      hasWatchError,
+    };
+  }, [snapshot?.sources, snapshot?.downloads, snapshot?.watches, liveSpeed]);
+
+  const activeSourceInFiles = view === "files" && Boolean(sourceId);
+
+  const shellStyle = useMemo(
+    () =>
+      ({
+        "--sidebar-width": `${sidebarWidth}px`,
+      }) as CSSProperties,
+    [sidebarWidth],
+  );
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${resizingSidebar ? "resizing-sidebar" : ""}`}
+      style={shellStyle}
+    >
       <aside className="sidebar">
         <button
+          type="button"
           className="brand"
-          onClick={() => navigate("files")}
+          onClick={() => navigateView("files", { resetFilesToRoot: true })}
           aria-label="sharelink-manager 首页"
         >
           <span className="brand-mark">
@@ -189,103 +820,195 @@ export default function App() {
           </span>
           <span className="brand-name">sharelink-manager</span>
         </button>
-        <button
-          className="sidebar-search"
-          onClick={() => {
-            navigate("files");
-            setTimeout(
-              () =>
-                document
-                  .querySelector<HTMLInputElement>("#file-search")
-                  ?.focus(),
-              50,
-            );
-          }}
+
+        {view !== "files" && (
+          <button
+            type="button"
+            className="sidebar-search"
+            onClick={focusFileSearch}
+          >
+            <Search size={15} />
+            <span>搜索文件</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        )}
+
+        <div
+          className={`nav-label ${view === "files" ? "sidebar-nav-section" : ""}`}
         >
-          <Search size={15} />
-          <span>搜索文件</span>
-          <kbd>Ctrl K</kbd>
-        </button>
-        <div className="nav-label">工作空间</div>
+          工作空间
+        </div>
+
         <nav className="nav-main" aria-label="主导航">
-          {nav.map((n) => (
-            <button
-              key={n.id}
-              className={`nav-item ${view === n.id && !activeName ? "active" : ""}`}
-              onClick={() => navigate(n.id)}
-            >
-              <n.icon size={18} strokeWidth={1.8} />
-              <span>{n.label}</span>
-              {n.id === "downloads" && activeCount > 0 && (
-                <span className="nav-count">{activeCount}</span>
-              )}
-            </button>
-          ))}
+          {NAV_ITEMS.map((item) => {
+            const isCurrent =
+              item.id === "files"
+                ? view === "files" && !activeSourceInFiles
+                : view === item.id;
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ${isCurrent ? "active" : ""}`}
+                aria-current={isCurrent ? "page" : undefined}
+                onClick={() =>
+                  navigateView(item.id, {
+                    resetFilesToRoot: item.id === "files",
+                    clearWatchFilter: item.id === "watches",
+                  })
+                }
+              >
+                <item.icon size={18} strokeWidth={1.8} />
+                <span>{item.label}</span>
+
+                {item.id === "sources" &&
+                  (sidebarMetrics.sourcesCount > 0 ||
+                    sidebarMetrics.hasSourceError) && (
+                    <span className="nav-badges">
+                      {sidebarMetrics.hasSourceError && (
+                        <span
+                          className="nav-alert-dot"
+                          title="有来源扫描异常或需要密码"
+                          aria-label="存在异常来源"
+                        />
+                      )}
+                      {sidebarMetrics.sourcesCount > 0 && (
+                        <span className="nav-count">
+                          {sidebarMetrics.sourcesCount}
+                        </span>
+                      )}
+                    </span>
+                  )}
+
+                {item.id === "downloads" &&
+                  (sidebarMetrics.activeDownloads > 0 ||
+                    sidebarMetrics.speed > 0) && (
+                    <span className="nav-badges">
+                      {sidebarMetrics.speed > 0 && (
+                        <span
+                          className="nav-speed-pill"
+                          title={`当前总速度 ${bytes(sidebarMetrics.speed)}/s`}
+                        >
+                          {bytes(sidebarMetrics.speed)}/s
+                        </span>
+                      )}
+                      {sidebarMetrics.activeDownloads > 0 && (
+                        <span className="nav-count">
+                          {sidebarMetrics.activeDownloads}
+                        </span>
+                      )}
+                    </span>
+                  )}
+
+                {item.id === "watches" &&
+                  (sidebarMetrics.activeWatches > 0 ||
+                    sidebarMetrics.hasWatchError) && (
+                    <span className="nav-badges">
+                      {sidebarMetrics.hasWatchError && (
+                        <span
+                          className="nav-alert-dot"
+                          title="有目录监控检查异常"
+                          aria-label="存在异常监控"
+                        />
+                      )}
+                      {sidebarMetrics.activeWatches > 0 && (
+                        <span className="nav-count">
+                          {sidebarMetrics.activeWatches}
+                        </span>
+                      )}
+                    </span>
+                  )}
+              </button>
+            );
+          })}
         </nav>
+
         <div className="nav-label source-label">
           <span>我的来源</span>
-          <button title="添加来源" aria-label="添加来源" onClick={showImport}>
+          <button
+            type="button"
+            title="添加来源 (Ctrl+N)"
+            aria-label="添加来源"
+            onClick={() => showImport()}
+          >
             <Plus size={15} />
           </button>
         </div>
+
         <div className="sidebar-sources">
           {!snapshot ? (
-            <div className="no-sources">
-              <Loader2 size={18} className="animate-spin" />
-              <p>正在读取来源…</p>
+            <div className="sidebar-sources-empty">
+              <Loader2 size={14} className="animate-spin" />
+              <span>正在读取来源…</span>
             </div>
-          ) : snapshot.sources.length ? (
+          ) : snapshot.sources.length > 0 ? (
             <DirectoryTree
               sources={snapshot.sources}
               location={{
                 sourceId: view === "files" ? sourceId : "",
                 nodeId: folderId,
               }}
-              onNavigate={browseSource}
+              onNavigate={selectLocation}
+              onScanSource={handleTreeScanSource}
+              onWatchTarget={handleTreeWatchTarget}
+              refresh={refresh}
             />
           ) : (
-            <div className="no-sources">
-              <FolderClosed size={19} />
-              <p>还没有分享来源</p>
-              <button onClick={showImport}>
-                添加第一个链接 <Plus size={12} />
-              </button>
-            </div>
+            <p className="sidebar-sources-empty">暂无来源，点击上方 + 添加</p>
           )}
         </div>
+
         <div className="sidebar-bottom">
           <div className="sidebar-footer">
             <button
+              type="button"
               className={view === "settings" ? "selected" : ""}
-              onClick={() => navigate("settings")}
+              aria-current={view === "settings" ? "page" : undefined}
+              onClick={() => navigateView("settings")}
             >
               <Settings2 size={16} />
-              偏好设置
+              <span>偏好设置</span>
+              {settingsDirty && (
+                <span
+                  className="nav-dirty-dot"
+                  title="有未保存的设置更改"
+                  aria-label="有未保存更改"
+                />
+              )}
             </button>
             <button
+              type="button"
               aria-label="使用帮助"
-              title="使用帮助"
+              title="使用帮助与快捷键"
               onClick={() => setHelpOpen(true)}
             >
               <CircleHelp size={17} />
             </button>
           </div>
         </div>
+
+        <div
+          className={`sidebar-resizer ${resizingSidebar ? "resizing" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧边栏宽度"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={MAX_SIDEBAR_WIDTH}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          data-resizing={resizingSidebar ? "true" : undefined}
+          title="拖动调整侧边栏宽度，双击恢复默认"
+          onPointerDown={handleResizerPointerDown}
+          onPointerMove={handleResizerPointerMove}
+          onPointerUp={finishSidebarResize}
+          onPointerCancel={finishSidebarResize}
+          onDoubleClick={resetSidebarWidth}
+          onKeyDown={handleResizerKeyDown}
+        />
       </aside>
+
       <div className="workspace">
-        <header className="topbar">
-          <div className="breadcrumbs">
-            <span>我的资料库</span>
-            <ChevronRight size={13} />
-            <strong>{title}</strong>
-          </div>
-          {scanning && (
-            <div className="topbar-status">
-              <Loader2 size={13} className="animate-spin" />
-              <span>正在更新索引</span>
-            </div>
-          )}
-        </header>
         <main
           className={`main-content ${view === "files" ? "file-workspace" : ""}`}
         >
@@ -304,6 +1027,7 @@ export default function App() {
           {snapshot?.desktop.error && (
             <ErrorPanel>{snapshot.desktop.error}</ErrorPanel>
           )}
+
           {!snapshot ? (
             <div className="boot-loading">
               <Loader2 className="animate-spin" size={26} />
@@ -311,202 +1035,389 @@ export default function App() {
             </div>
           ) : (
             <>
-              {view === "files" && (
+              {/* Persistent FilesView: keeps location, filters, sort, page, selection & history intact */}
+              <div
+                className="files-view-host"
+                style={{ display: view === "files" ? undefined : "none" }}
+                aria-hidden={view !== "files" || undefined}
+              >
                 <FilesView
+                  active={view === "files"}
                   snapshot={snapshot}
                   location={{ sourceId, nodeId: folderId }}
                   onNavigate={selectLocation}
                   resetToken={fileReset}
-                  onAdd={showImport}
+                  onAdd={() => showImport()}
+                  onOpenImport={() => showImport()}
                   refresh={refresh}
-                  onDownloads={() => navigate("downloads")}
+                  onDownloads={() => navigateView("downloads")}
+                  density={density}
+                  onDensityChange={handleDensityChange}
+                  onOpenDuplicates={() => setDuplicatesOpen(true)}
+                  onNavigateWatch={navigateToWatches}
+                  onQuickToggleSkipConfirm={handleQuickToggleSkipConfirm}
                 />
-              )}
-              {view === "sources" && (
-                <SourcesView
-                  snapshot={snapshot}
-                  onAdd={showImport}
-                  onBrowse={browseSource}
-                  refresh={refresh}
-                />
-              )}
-              {view === "downloads" && (
-                <DownloadsView
-                  snapshot={snapshot}
-                  refresh={refresh}
-                  onBrowse={() => navigate("files")}
-                />
-              )}
-              {view === "activity" && <ActivityView snapshot={snapshot} />}
-              {view === "settings" && (
-                <SettingsView snapshot={snapshot} refresh={refresh} />
+              </div>
+
+              {view !== "files" && (
+                <Suspense
+                  fallback={
+                    <div className="boot-loading">
+                      <Loader2 className="animate-spin" size={22} />
+                    </div>
+                  }
+                >
+                  {view === "sources" && (
+                    <SourcesView
+                      snapshot={snapshot}
+                      providers={providers}
+                      onAdd={() => showImport()}
+                      onOpenImport={() => showImport()}
+                      onBrowse={browseSource}
+                      onNavigateWatch={(id) => navigateToWatches(id, "")}
+                      refresh={refresh}
+                    />
+                  )}
+                  {view === "downloads" && (
+                    <DownloadsView
+                      snapshot={snapshot}
+                      refresh={refresh}
+                      onBrowse={() => navigateView("files")}
+                      density={density}
+                      onDensityChange={handleDensityChange}
+                      onOpenSettings={() => navigateView("settings")}
+                      onJumpSource={(id) => {
+                        const target = snapshot.sources.find(
+                          (s) => s.id === id,
+                        );
+                        selectLocation(id, target?.rootId || "");
+                      }}
+                      onOpenPassword={(src) => setPasswordSource(src)}
+                    />
+                  )}
+                  {view === "watches" && (
+                    <WatchesView
+                      snapshot={snapshot}
+                      density={density}
+                      onDensityChange={handleDensityChange}
+                      filterSourceId={watchFilterSourceId}
+                      filterNodeId={watchFilterNodeId}
+                      onClearFilter={() => {
+                        setWatchFilterSourceId("");
+                        setWatchFilterNodeId("");
+                      }}
+                      onRefresh={refresh}
+                      onJumpFolder={(srcId, nodeId) =>
+                        selectLocation(srcId, nodeId)
+                      }
+                    />
+                  )}
+                  {view === "activity" && (
+                    <ActivityView
+                      snapshot={snapshot}
+                      onJumpSource={(id) => {
+                        const target = snapshot.sources.find(
+                          (s) => s.id === id,
+                        );
+                        selectLocation(id, target?.rootId || "");
+                      }}
+                      onJumpDownloads={() => navigateView("downloads")}
+                    />
+                  )}
+                  {view === "settings" && (
+                    <SettingsView
+                      snapshot={snapshot}
+                      refresh={refresh}
+                      density={density}
+                      onDensityChange={handleDensityChange}
+                      onThemeChange={handleThemeChange}
+                      onDirtyChange={setSettingsDirty}
+                      saveRef={settingsSaveRef}
+                    />
+                  )}
+                </Suspense>
               )}
             </>
           )}
         </main>
       </div>
-      <Dialog
-        open={importOpen}
-        onOpenChange={(open) => {
-          if (!importing) setImportOpen(open);
-        }}
-        title="添加分享来源"
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void importSources();
-          }}
-        >
-          <label className="field-label" htmlFor="source-links">
-            文件夹链接 <span>支持批量添加，每行一个</span>
-          </label>
-          <textarea
-            id="source-links"
-            className="input link-input"
-            rows={5}
-            autoFocus
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder={
-              "https://mega.nz/folder/xxxxxxxx#解密密钥\nhttps://example-my.sharepoint.com/:f:/g/…"
+
+      {/* Global Smart Import Dialog */}
+      <Suspense fallback={null}>
+        {importOpen && (
+          <ImportDialog
+            open={importOpen}
+            onOpenChange={(open) => {
+              setImportOpen(open);
+              if (!open) setImportInitialText("");
+            }}
+            providers={providers}
+            initialText={importInitialText}
+            onLocateSource={(id) => {
+              const target = snapshot?.sources.find((s) => s.id === id);
+              browseSource(id, target?.rootId || "");
+            }}
+            refresh={refresh}
+          />
+        )}
+      </Suspense>
+
+      {/* Global Duplicate Finder Dialog */}
+      <Suspense fallback={null}>
+        {duplicatesOpen && (
+          <DuplicatesDialog
+            open={duplicatesOpen}
+            onOpenChange={setDuplicatesOpen}
+            downloads={snapshot?.downloads}
+            onJumpFolder={(srcId, nodeId) =>
+              selectLocation(srcId, nodeId || "")
             }
-            spellCheck={false}
-            required
-            disabled={importing}
+            onRevealDownload={(downloadId) => {
+              void api
+                .revealDownloadFile(downloadId)
+                .catch((e) => toast.error(errorText(e)));
+            }}
           />
-          <label className="field-label mt-5" htmlFor="source-name">
-            来源名称 <span>选填，单个链接时生效</span>
-          </label>
-          <input
-            id="source-name"
-            className="input"
-            value={name}
-            maxLength={120}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="例如：设计素材、学习资料"
-            disabled={importing}
+        )}
+      </Suspense>
+
+      {/* Single-layer Watch Dialog launched from DirectoryTree */}
+      <Suspense fallback={null}>
+        {snapshot && quickWatchTarget && (
+          <WatchDialog
+            snapshot={snapshot}
+            target={quickWatchTarget}
+            onClose={() => setQuickWatchTarget(null)}
+            onSaved={refresh}
           />
-          <div className="hint-box">
-            <Link2 size={16} />
-            <span>
-              支持 MEGA 和 OneDrive 企业版／SharePoint 公开分享。MEGA
-              链接需保留密钥。
-            </span>
-          </div>
-          {importErrors.length > 0 && (
-            <ErrorPanel>
-              <div className="import-errors">
-                {importErrors.map((msg, i) => (
-                  <p key={i}>{msg}</p>
-                ))}
-              </div>
-            </ErrorPanel>
-          )}
+        )}
+      </Suspense>
+
+      {/* Source Password Dialog launched from DownloadsView recovery */}
+      <Suspense fallback={null}>
+        {passwordSource && (
+          <SourcePasswordDialog
+            source={passwordSource}
+            onClose={() => setPasswordSource(null)}
+            refresh={refresh}
+          />
+        )}
+      </Suspense>
+
+      {/* Unsaved Settings Leave Guard Dialog */}
+      <Dialog
+        open={pendingNav !== null}
+        onOpenChange={(open) => {
+          if (!open && !savingBeforeLeave) setPendingNav(null);
+        }}
+        title="有未保存的设置更改"
+        description="当前偏好设置包含尚未保存的修改。离开前是否保存这些更改？"
+        footer={
           <div className="dialog-footer">
             <Button
               type="button"
               variant="ghost"
-              onClick={() => void importFile()}
-              disabled={importing}
+              disabled={savingBeforeLeave}
+              onClick={() => setPendingNav(null)}
             >
-              从 TXT 导入
+              留在设置页
             </Button>
             <div>
               <Button
                 type="button"
                 variant="outline"
-                onClick={() => setImportOpen(false)}
-                disabled={importing}
+                disabled={savingBeforeLeave}
+                onClick={handleDiscardAndLeave}
               >
-                取消
+                放弃更改并离开
               </Button>
-              <Button type="submit" disabled={importing || !text.trim()}>
-                {importing ? <Loader2 className="animate-spin" /> : <Plus />}
-                添加并扫描
+              <Button
+                type="button"
+                disabled={savingBeforeLeave}
+                onClick={() => void handleSaveAndLeave()}
+              >
+                {savingBeforeLeave ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Save />
+                )}
+                保存并离开
               </Button>
             </div>
           </div>
-        </form>
+        }
+      >
+        <p className="text-[13px] text-muted-foreground leading-relaxed">
+          外观主题、界面密度和开机自启动已即时生效；其余下载目录、路径模板、代理及通知等配置需要保存后才会生效。
+        </p>
       </Dialog>
+
+      {/* v1.2.0 Help & Shortcuts Dialog */}
       <Dialog
         open={helpOpen}
         onOpenChange={setHelpOpen}
-        title="开始使用 sharelink-manager"
+        title="使用指南 · ShareLink Manager"
+        description="跨网盘聚合管理公开分享文件夹：智能导入、高级筛选、自动监控追更与断点续传。"
+        className="help-dialog"
+        footer={
+          <div className="dialog-footer">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={async () => {
+                try {
+                  setLicenses(await api.getLicenses());
+                  setHelpOpen(false);
+                  setLegalOpen(true);
+                } catch (e) {
+                  toast.error(errorText(e));
+                }
+              }}
+            >
+              开源许可
+            </Button>
+            <div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setHelpOpen(false)}
+              >
+                关闭
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setHelpOpen(false);
+                  showImport();
+                }}
+              >
+                添加分享来源
+                <ArrowUpRight />
+              </Button>
+            </div>
+          </div>
+        }
       >
-        <div className="help-steps">
-          <div>
-            <span>01</span>
-            <section>
-              <h3>添加公开文件夹</h3>
+        <div className="space-y-4">
+          <section>
+            <h3 className="text-[13px] font-semibold text-foreground mb-2">
+              支持 7 大公开分享网盘与自建服务
+            </h3>
+            <div className="help-providers">
+              {PROVIDER_ORDER.map((p) => (
+                <ProviderBadge key={p} provider={p} />
+              ))}
+            </div>
+          </section>
+
+          <div className="help-grid">
+            <article className="help-card">
+              <div className="help-card-title">
+                <Sparkles size={15} />
+                <h3>智能导入与密码提取</h3>
+              </div>
               <p>
-                粘贴 MEGA 或 OneDrive 企业版／SharePoint 公开文件夹链接，也可从
-                TXT 导入。
+                直接粘贴聊天或论坛文本即可自动提取多个链接与同行/下行访问密码，支持将{" "}
+                <code>.txt</code>{" "}
+                文件或网页链接直接拖入窗口导入，自动按规范化地址去重。
               </p>
-            </section>
+            </article>
+
+            <article className="help-card">
+              <div className="help-card-title">
+                <Radio size={15} />
+                <h3>目录监控规则 2.0</h3>
+              </div>
+              <p>
+                同一目录支持多条独立监控规则，支持包含/排除关键词或正则、文件分类与大小区间筛选，编辑时可实时预览命中文件数与总大小。
+              </p>
+            </article>
+
+            <article className="help-card">
+              <div className="help-card-title">
+                <SlidersHorizontal size={15} />
+                <h3>路径模板与按次覆盖</h3>
+              </div>
+              <p>
+                内置 17 个路径变量，支持按 <code>{"{category}"}</code>、
+                <code>{"{modified_year}"}</code>、
+                <code>{"{modified_month}"}</code>{" "}
+                归档；下载确认时可临时自定义目录、模板和同名文件冲突策略。
+              </p>
+            </article>
+
+            <article className="help-card">
+              <div className="help-card-title">
+                <DatabaseBackup size={15} />
+                <h3>代理测试与配置热备份</h3>
+              </div>
+              <p>
+                偏好设置支持一键读取并测试系统代理（凭据经 Windows DPAPI
+                本地加密存储），并支持 JSON 配置迁移与 SQLite 在线热备份。
+              </p>
+            </article>
           </div>
-          <div>
-            <span>02</span>
-            <section>
-              <h3>搜索、浏览与选择</h3>
-              <p>
-                全部文件支持跨来源搜索。进入一个来源可逐层浏览目录；勾选文件夹会包含其全部子文件。
-              </p>
-            </section>
-          </div>
-          <div>
-            <span>03</span>
-            <section>
-              <h3>加入下载队列</h3>
-              <p>
-                文件保留目录层级，支持暂停和续传。完成后显示所用的校验方式。
-              </p>
-            </section>
+
+          <section className="help-note">
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-foreground mb-2.5">
+              <Keyboard size={15} className="text-[var(--green)]" />
+              <span>常用快捷键</span>
+            </div>
+            <div className="help-shortcuts">
+              <div>
+                <span>聚焦文件搜索</span>
+                <kbd>Ctrl + K</kbd>
+              </div>
+              <div>
+                <span>添加分享来源</span>
+                <kbd>Ctrl + N</kbd>
+              </div>
+              <div>
+                <span>切换 5 个主视图</span>
+                <kbd>Ctrl + 1~5</kbd>
+              </div>
+              <div>
+                <span>打开偏好设置</span>
+                <kbd>Ctrl + ,</kbd>
+              </div>
+              <div>
+                <span>刷新资料库数据</span>
+                <kbd>F5</kbd>
+              </div>
+              <div>
+                <span>保存设置（设置页）</span>
+                <kbd>Ctrl + S</kbd>
+              </div>
+              <div>
+                <span>全选当前页（文件页）</span>
+                <kbd>Ctrl + A</kbd>
+              </div>
+              <div>
+                <span>返回上级 / 后退</span>
+                <kbd>Backspace / Alt+←</kbd>
+              </div>
+            </div>
+          </section>
+
+          <div className="flex items-start gap-2 text-xs text-muted-foreground leading-relaxed">
+            <CircleAlert size={14} className="mt-0.5 shrink-0" />
+            <span>
+              右键点击文件、来源卡片、目录树、下载任务或监控条目均可打开桌面快捷菜单；收起到托盘后仍会持续监控和下载。
+            </span>
           </div>
         </div>
-        <div className="help-note">
-          <p>
-            <Cloud size={15} />
-            MEGA 的传输配额仍然适用，额度不足时会保留进度。
-          </p>
-          <p>
-            <Database size={15} />
-            收起到托盘后继续扫描和下载；退出程序会保存进度。
-          </p>
-          <p>
-            <Search size={15} />按 Ctrl + K 搜索，按 Ctrl + N 添加来源。
-          </p>
-        </div>
-        <Button
-          variant="ghost"
-          className="mt-4"
-          onClick={async () => {
-            try {
-              setLicenses(await call<string>("GetLicenses"));
-              setHelpOpen(false);
-              setLegalOpen(true);
-            } catch (e) {
-              toast.error(errorText(e));
-            }
-          }}
-        >
-          开源许可
-        </Button>
-        <Button
-          className="w-full mt-5"
-          onClick={() => {
-            setHelpOpen(false);
-            showImport();
-          }}
-        >
-          添加分享来源
-          <ArrowUpRight />
-        </Button>
       </Dialog>
+
       <Dialog open={legalOpen} onOpenChange={setLegalOpen} title="开源许可">
         <pre className="legal-text">{licenses}</pre>
       </Dialog>
-      <CloseDialog snapshot={snapshot} refresh={refresh} />
+
+      <CloseDialog
+        snapshot={snapshot}
+        refresh={refresh}
+        open={closeDialogOpen}
+        onOpenChange={setCloseDialogOpen}
+      />
     </div>
   );
 }

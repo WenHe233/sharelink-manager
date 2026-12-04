@@ -113,7 +113,9 @@ export interface FilesViewProps {
   onOpenDuplicates?: () => void;
   onNavigateWatch?: (sourceId: string, nodeId?: string) => void;
   onOpenImport?: () => void;
-  onQuickToggleSkipConfirm?: (skip: boolean) => void;
+  onQuickToggleSkipConfirm?: (skip: boolean) => void | Promise<void>;
+  /** Whether FilesView is the currently visible view (gates global window shortcuts while kept mounted). */
+  active?: boolean;
 }
 
 const categories = [
@@ -190,6 +192,7 @@ export function FilesView({
   onNavigateWatch,
   onOpenImport,
   onQuickToggleSkipConfirm,
+  active = true,
 }: FilesViewProps) {
   const openImport = onOpenImport ?? onAdd;
   const { sourceId } = location;
@@ -627,6 +630,7 @@ export function FilesView({
 
   // Desktop keyboard shortcuts: Ctrl+A (select page), Alt+Left / Backspace (up/back), Esc (clear selection/search)
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (hasOpenDialog || entryMenu.open || sourceMenu.open) return;
 
@@ -672,6 +676,7 @@ export function FilesView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    active,
     hasOpenDialog,
     entryMenu.open,
     sourceMenu.open,
@@ -915,7 +920,7 @@ export function FilesView({
 
   const persistSkipConfirm = async (skip: boolean) => {
     if (onQuickToggleSkipConfirm) {
-      onQuickToggleSkipConfirm(skip);
+      await onQuickToggleSkipConfirm(skip);
       return;
     }
     await api.saveSettings({
