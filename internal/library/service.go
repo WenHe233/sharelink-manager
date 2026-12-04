@@ -824,12 +824,28 @@ func (s *Service) RemoveSource(id string) error {
 	return err
 }
 
-func (s *Service) DataDir() string                                { return s.store.Dir }
-func (s *Service) GetSource(id string) (Source, error)            { return s.store.Source(id) }
-func (s *Service) Search(o SearchOptions) (SearchResult, error)   { return s.store.Search(o) }
-func (s *Service) GetEntry(id int64) (Entry, error)               { return s.store.Entry(id) }
-func (s *Service) GetDownload(id string) (Download, error)        { return s.store.Download(id) }
-func (s *Service) GetSettings() (Settings, error)                 { return s.store.Settings() }
+func (s *Service) DataDir() string                                      { return s.store.Dir }
+func (s *Service) GetSource(id string) (Source, error)                  { return s.store.Source(id) }
+func (s *Service) Search(o SearchOptions) (SearchResult, error)         { return s.store.Search(o) }
+func (s *Service) FindDuplicates(minSize int64) ([]DuplicateGroup, error) {
+	return s.store.FindDuplicates(minSize)
+}
+func (s *Service) ListDownloads(filter DownloadFilter) (DownloadPage, error) {
+	page, err := s.store.ListDownloads(filter)
+	if err != nil {
+		return page, err
+	}
+	s.overlayLiveTransfers(page.Items)
+	progress := s.buildDownloadProgressPayload()
+	page.TotalSpeed = progress.TotalSpeed
+	return page, nil
+}
+func (s *Service) ListActivities(filter ActivityFilter) (ActivityPage, error) {
+	return s.store.ListActivities(filter)
+}
+func (s *Service) GetEntry(id int64) (Entry, error)        { return s.store.Entry(id) }
+func (s *Service) GetDownload(id string) (Download, error) { return s.store.Download(id) }
+func (s *Service) GetSettings() (Settings, error)          { return s.store.Settings() }
 
 func (s *Service) IgnoreSourceError(id string, ignore bool) error {
 	s.mu.Lock()

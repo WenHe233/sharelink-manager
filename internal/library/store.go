@@ -700,6 +700,104 @@ func (s *Store) Entry(id int64) (Entry, error) {
 	return scanEntry(s.readDB().QueryRow("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.id=?", id))
 }
 
+func escapeLikePattern(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
+func downloadStatusRank(status string) int {
+	switch status {
+	case "completed":
+		return 6
+	case "downloading", "verifying":
+		return 5
+	case "queued", "retry_wait":
+		return 4
+	case "paused":
+		return 3
+	case "failed":
+		return 2
+	case "canceled":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *Store) attachDownloadStatus(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	type pair struct{ sourceID, nodeID string }
+	bySource := map[string][]string{}
+	seenPair := map[pair]bool{}
+	for _, e := range entries {
+		if e.Directory {
+			continue
+		}
+		p := pair{e.SourceID, e.NodeID}
+		if seenPair[p] {
+			continue
+		}
+		seenPair[p] = true
+		bySource[e.SourceID] = append(bySource[e.SourceID], e.NodeID)
+	}
+	if len(bySource) == 0 {
+		return nil
+	}
+
+	type dlInfo struct {
+		id      string
+		status  string
+		updated int64
+		rank    int
+	}
+	best := map[pair]dlInfo{}
+	for sourceID, nodeIDs := range bySource {
+		placeholders := strings.Repeat("?,", len(nodeIDs))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(nodeIDs)+1)
+		args = append(args, sourceID)
+		for _, nid := range nodeIDs {
+			args = append(args, nid)
+		}
+		rows, err := s.readDB().Query("SELECT id,node_id,status,updated FROM downloads WHERE source_id=? AND node_id IN ("+placeholders+")", args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, nodeID, status string
+			var updated int64
+			if err = rows.Scan(&id, &nodeID, &status, &updated); err != nil {
+				rows.Close()
+				return err
+			}
+			p := pair{sourceID, nodeID}
+			rank := downloadStatusRank(status)
+			prev, exists := best[p]
+			if !exists || rank > prev.rank || (rank == prev.rank && updated > prev.updated) {
+				best[p] = dlInfo{id: id, status: status, updated: updated, rank: rank}
+			}
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+
+	for i := range entries {
+		if entries[i].Directory {
+			continue
+		}
+		if info, ok := best[pair{entries[i].SourceID, entries[i].NodeID}]; ok {
+			entries[i].DownloadStatus = info.status
+			entries[i].DownloadID = info.id
+		}
+	}
+	return nil
+}
+
 func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 	where := []string{"1=1"}
 	args := []any{}
@@ -721,6 +819,59 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 	if o.Category != "" {
 		where = append(where, "e.category=?")
 		args = append(args, o.Category)
+	}
+	if extRaw := strings.TrimSpace(o.Ext); extRaw != "" {
+		parts := strings.FieldsFunc(extRaw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t'
+		})
+		var extClauses []string
+		for _, p := range parts {
+			p = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p), "."))
+			if p == "" {
+				continue
+			}
+			extClauses = append(extClauses, `lower(e.name) LIKE ? ESCAPE '\'`)
+			args = append(args, "%."+escapeLikePattern(p))
+		}
+		if len(extClauses) > 0 {
+			where = append(where, "e.directory=0 AND ("+strings.Join(extClauses, " OR ")+")")
+		}
+	}
+	if excludeRaw := strings.TrimSpace(strings.ToLower(o.Exclude)); excludeRaw != "" {
+		if len(excludeRaw) > 500 {
+			return SearchResult{}, errors.New("排除词过长")
+		}
+		for _, term := range strings.Fields(excludeRaw) {
+			where = append(where, "instr(e.search_text,?)=0")
+			args = append(args, term)
+		}
+	}
+	if o.MinSize > 0 {
+		where = append(where, "e.directory=0 AND e.size>=?")
+		args = append(args, o.MinSize)
+	}
+	if o.MaxSize > 0 {
+		where = append(where, "e.directory=0 AND e.size<=?")
+		args = append(args, o.MaxSize)
+	}
+	if o.RecentDays > 0 {
+		cutoff := time.Now().AddDate(0, 0, -o.RecentDays).Unix()
+		where = append(where, "e.first_seen>=?")
+		args = append(args, cutoff)
+	}
+	if o.OnlyUndownloaded {
+		where = append(where, "e.directory=0 AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.source_id=e.source_id AND d.node_id=e.node_id AND d.status='completed')")
+	}
+	if prov := strings.TrimSpace(o.Provider); prov != "" {
+		if spec, ok := cloud.DefaultRegistry.Spec(prov); ok {
+			prov = spec.ID
+		}
+		where = append(where, "s.provider=?")
+		args = append(args, prov)
+	}
+	if tag := strings.TrimSpace(o.Tag); tag != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM json_each(s.tags) WHERE lower(value)=lower(?))")
+		args = append(args, tag)
 	}
 	query := strings.TrimSpace(strings.ToLower(o.Query))
 	if len(query) > 500 {
@@ -773,7 +924,242 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 		}
 		result.Entries = append(result.Entries, e)
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return result, err
+	}
+	if err = s.attachDownloadStatus(result.Entries); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// FindDuplicates discovers cross-source (and intra-source) duplicate files first
+// by non-empty content hash, then by matching (size > 0, lower(name)) for remaining files.
+func (s *Store) FindDuplicates(minSize int64) ([]DuplicateGroup, error) {
+	if minSize <= 0 {
+		minSize = 1
+	}
+	groups := []DuplicateGroup{}
+	groupedEntryIDs := map[int64]bool{}
+
+	// 1. Exact hash duplicates
+	hashRows, err := s.readDB().Query(`
+SELECT `+entryColumns+`
+FROM entries e JOIN sources s ON s.id=e.source_id
+WHERE e.directory=0 AND e.size>=? AND e.hash<>''
+  AND e.hash IN (SELECT hash FROM entries WHERE directory=0 AND size>=? AND hash<>'' GROUP BY hash HAVING count(*)>1)
+ORDER BY e.hash, e.size DESC, e.source_id, e.path`, minSize, minSize)
+	if err != nil {
+		return nil, err
+	}
+	byHash := map[string][]Entry{}
+	var hashOrder []string
+	for hashRows.Next() {
+		e, scanErr := scanEntry(hashRows)
+		if scanErr != nil {
+			hashRows.Close()
+			return nil, scanErr
+		}
+		if _, ok := byHash[e.Hash]; !ok {
+			hashOrder = append(hashOrder, e.Hash)
+		}
+		byHash[e.Hash] = append(byHash[e.Hash], e)
+		groupedEntryIDs[e.ID] = true
+	}
+	if err = hashRows.Err(); err != nil {
+		hashRows.Close()
+		return nil, err
+	}
+	hashRows.Close()
+
+	for _, h := range hashOrder {
+		items := byHash[h]
+		if len(items) < 2 {
+			continue
+		}
+		_ = s.attachDownloadStatus(items)
+		groups = append(groups, DuplicateGroup{
+			Key:        "hash:" + h,
+			MatchKind:  "hash",
+			Name:       items[0].Name,
+			Size:       items[0].Size,
+			Hash:       h,
+			WastedSize: int64(len(items)-1) * items[0].Size,
+			Entries:    items,
+		})
+	}
+
+	// 2. Fallback (size > 0, lower(name)) duplicates for entries not already grouped by hash
+	nameRows, err := s.readDB().Query(`
+SELECT `+entryColumns+`
+FROM entries e JOIN sources s ON s.id=e.source_id
+WHERE e.directory=0 AND e.size>=?
+  AND EXISTS (
+    SELECT 1 FROM entries e2
+    WHERE e2.directory=0 AND e2.size=e.size AND lower(e2.name)=lower(e.name) AND e2.id<>e.id
+  )
+ORDER BY e.size DESC, lower(e.name), e.source_id, e.path`, minSize)
+	if err != nil {
+		return nil, err
+	}
+	type nameKey struct {
+		size int64
+		name string
+	}
+	byName := map[nameKey][]Entry{}
+	var nameOrder []nameKey
+	for nameRows.Next() {
+		e, scanErr := scanEntry(nameRows)
+		if scanErr != nil {
+			nameRows.Close()
+			return nil, scanErr
+		}
+		if groupedEntryIDs[e.ID] {
+			continue
+		}
+		k := nameKey{size: e.Size, name: strings.ToLower(e.Name)}
+		if _, ok := byName[k]; !ok {
+			nameOrder = append(nameOrder, k)
+		}
+		byName[k] = append(byName[k], e)
+	}
+	if err = nameRows.Err(); err != nil {
+		nameRows.Close()
+		return nil, err
+	}
+	nameRows.Close()
+
+	for _, k := range nameOrder {
+		items := byName[k]
+		if len(items) < 2 {
+			continue
+		}
+		_ = s.attachDownloadStatus(items)
+		groups = append(groups, DuplicateGroup{
+			Key:        fmt.Sprintf("name:%d:%s", k.size, k.name),
+			MatchKind:  "name_size",
+			Name:       items[0].Name,
+			Size:       items[0].Size,
+			WastedSize: int64(len(items)-1) * items[0].Size,
+			Entries:    items,
+		})
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].WastedSize != groups[j].WastedSize {
+			return groups[i].WastedSize > groups[j].WastedSize
+		}
+		if groups[i].Size != groups[j].Size {
+			return groups[i].Size > groups[j].Size
+		}
+		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
+	})
+	return groups, nil
+}
+
+func (s *Store) ListDownloads(filter DownloadFilter) (DownloadPage, error) {
+	page := DownloadPage{Items: []Download{}}
+	// Global tab counts
+	if err := s.readDB().QueryRow(`SELECT
+ coalesce(sum(CASE WHEN status IN ('queued','downloading','verifying','paused','retry_wait') THEN 1 ELSE 0 END),0),
+ coalesce(sum(CASE WHEN status='completed' THEN 1 ELSE 0 END),0),
+ coalesce(sum(CASE WHEN status='failed' THEN 1 ELSE 0 END),0)
+FROM downloads`).Scan(&page.Active, &page.Completed, &page.Failed); err != nil {
+		return page, err
+	}
+
+	where := []string{"1=1"}
+	args := []any{}
+	switch strings.ToLower(strings.TrimSpace(filter.Status)) {
+	case "", "all":
+	case "active":
+		where = append(where, "status IN ('queued','downloading','verifying','paused','retry_wait')")
+	default:
+		where = append(where, "status=?")
+		args = append(args, strings.ToLower(strings.TrimSpace(filter.Status)))
+	}
+	if filter.SourceID != "" {
+		where = append(where, "source_id=?")
+		args = append(args, filter.SourceID)
+	}
+	if filter.WatchID != "" {
+		where = append(where, "watch_id=?")
+		args = append(args, filter.WatchID)
+	}
+	if q := strings.TrimSpace(strings.ToLower(filter.Query)); q != "" {
+		where = append(where, "(instr(lower(name),?)>0 OR instr(lower(path),?)>0 OR instr(lower(source_name),?)>0)")
+		args = append(args, q, q, q)
+	}
+	clause := strings.Join(where, " AND ")
+	if err := s.readDB().QueryRow("SELECT count(*) FROM downloads WHERE "+clause, args...).Scan(&page.Total); err != nil {
+		return page, err
+	}
+	limit := filter.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
+	rows, err := s.readDB().Query("SELECT "+downloadSelectColumns+" FROM downloads WHERE "+clause+" ORDER BY CASE WHEN status IN ('downloading','verifying') THEN 0 WHEN status IN ('queued','retry_wait') THEN 1 ELSE 2 END, priority DESC, created DESC, rowid DESC LIMIT ? OFFSET ?", args...)
+	if err != nil {
+		return page, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		d, scanErr := scanDownload(rows)
+		if scanErr != nil {
+			return page, scanErr
+		}
+		page.Items = append(page.Items, d)
+	}
+	return page, rows.Err()
+}
+
+func (s *Store) ListActivities(filter ActivityFilter) (ActivityPage, error) {
+	page := ActivityPage{Items: []Activity{}}
+	where := []string{"1=1"}
+	args := []any{}
+	if kind := strings.TrimSpace(strings.ToLower(filter.Kind)); kind != "" && kind != "all" {
+		where = append(where, "kind=?")
+		args = append(args, kind)
+	}
+	if filter.SourceID != "" {
+		where = append(where, "source_id=?")
+		args = append(args, filter.SourceID)
+	}
+	if q := strings.TrimSpace(strings.ToLower(filter.Query)); q != "" {
+		where = append(where, "(instr(lower(message),?)>0 OR instr(lower(source_name),?)>0)")
+		args = append(args, q, q)
+	}
+	clause := strings.Join(where, " AND ")
+	if err := s.readDB().QueryRow("SELECT count(*) FROM activities WHERE "+clause, args...).Scan(&page.Total); err != nil {
+		return page, err
+	}
+	limit := filter.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
+	rows, err := s.readDB().Query("SELECT id,source_id,source_name,download_id,kind,message,time FROM activities WHERE "+clause+" ORDER BY id DESC LIMIT ? OFFSET ?", args...)
+	if err != nil {
+		return page, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a Activity
+		if err = rows.Scan(&a.ID, &a.SourceID, &a.SourceName, &a.DownloadID, &a.Kind, &a.Message, &a.Time); err != nil {
+			return page, err
+		}
+		page.Items = append(page.Items, a)
+	}
+	return page, rows.Err()
 }
 
 func (s *Store) Descendants(entry Entry) ([]Entry, error) {

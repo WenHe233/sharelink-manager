@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
-	"time"
 
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
 )
@@ -47,6 +48,7 @@ func (s *Store) Watches() ([]Watch, error) {
 	}
 	return result, rows.Err()
 }
+
 func (s *Store) Watch(id string) (Watch, error) {
 	return scanWatch(s.readDB().QueryRow("SELECT "+watchColumns+" FROM watches w JOIN sources s ON s.id=w.source_id WHERE w.id=?", id))
 }
@@ -59,7 +61,7 @@ func (s *Service) ListDirectories(sourceID, parentID string) ([]Directory, error
 	if parentID == "" {
 		parentID = source.RootID
 	}
-	rows, err := s.store.DB.Query("SELECT e.node_id,e.name,e.path,e.parent_id,EXISTS(SELECT 1 FROM entries child WHERE child.source_id=e.source_id AND child.parent_id=e.node_id AND child.directory=1) FROM entries e WHERE e.source_id=? AND e.parent_id=? AND e.directory=1 ORDER BY e.name COLLATE NOCASE", sourceID, parentID)
+	rows, err := s.store.readDB().Query("SELECT e.node_id,e.name,e.path,e.parent_id,EXISTS(SELECT 1 FROM entries child WHERE child.source_id=e.source_id AND child.parent_id=e.node_id AND child.directory=1) FROM entries e WHERE e.source_id=? AND e.parent_id=? AND e.directory=1 ORDER BY e.name COLLATE NOCASE", sourceID, parentID)
 	if err != nil {
 		return nil, err
 	}
@@ -75,25 +77,84 @@ func (s *Service) ListDirectories(sourceID, parentID string) ([]Directory, error
 	return result, rows.Err()
 }
 
+func (s *Service) prepareWatchDir(rawDir string) (string, error) {
+	dir := strings.TrimSpace(rawDir)
+	if dir == "" {
+		settings, err := s.store.Settings()
+		if err != nil {
+			return "", err
+		}
+		dir = settings.DownloadDir
+	}
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("请选择完整的下载目录路径")
+	}
+	dir = filepath.Clean(dir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	probe, err := os.CreateTemp(dir, ".sharelink-watch-check-*")
+	if err != nil {
+		return "", errors.New("下载目录不可写")
+	}
+	probe.Close()
+	_ = os.Remove(probe.Name())
+	return dir, nil
+}
+
 func (s *Service) SaveWatch(w Watch) (Watch, error) {
+	// Perform filesystem writability probe OUTSIDE Service.mu.
+	dir, err := s.prepareWatchDir(w.DownloadDir)
+	if err != nil {
+		return Watch{}, err
+	}
+	w.DownloadDir = dir
+
 	s.mu.Lock()
-	result, err := s.saveWatchLocked(w)
+	result, err := s.saveWatchPrevalidatedLocked(w)
 	s.mu.Unlock()
-	if err == nil && result.Enabled {
-		_ = s.Scan(result.SourceID)
+	if err == nil {
+		s.emit("watches:changed", nil)
+		if result.Enabled {
+			_ = s.triggerWatchScan(result)
+		}
 	}
 	return result, err
 }
 
+// saveWatchLocked is kept for direct unit tests; probes disk if called directly.
 func (s *Service) saveWatchLocked(w Watch) (Watch, error) {
+	dir, err := s.prepareWatchDir(w.DownloadDir)
+	if err != nil {
+		return Watch{}, err
+	}
+	w.DownloadDir = dir
+	return s.saveWatchPrevalidatedLocked(w)
+}
+
+func categoriesEqual(a, b []string) bool {
+	ca := append([]string(nil), a...)
+	cb := append([]string(nil), b...)
+	sort.Strings(ca)
+	sort.Strings(cb)
+	return slices.Equal(ca, cb)
+}
+
+func (s *Service) saveWatchPrevalidatedLocked(w Watch) (Watch, error) {
 	w.Name = strings.TrimSpace(w.Name)
 	if len([]rune(w.Name)) > 120 {
 		return Watch{}, errors.New("监控名称不能超过 120 个字符")
 	}
 	w.Pattern = strings.TrimSpace(w.Pattern)
+	w.ExcludePattern = strings.TrimSpace(w.ExcludePattern)
 	if w.MatchTarget == "" {
 		w.MatchTarget = "name"
 	}
+	cleanCats, err := normalizeWatchCategories(w.Categories)
+	if err != nil {
+		return Watch{}, err
+	}
+	w.Categories = cleanCats
 	if _, err := watchMatcher(w); err != nil {
 		return Watch{}, err
 	}
@@ -116,56 +177,49 @@ func (s *Service) saveWatchLocked(w Watch) (Watch, error) {
 	}
 	w.Path = "/"
 	if w.NodeID != source.RootID {
-		if err = s.store.DB.QueryRow("SELECT path FROM entries WHERE source_id=? AND node_id=? AND directory=1", w.SourceID, w.NodeID).Scan(&w.Path); err != nil {
+		if err = s.store.readDB().QueryRow("SELECT path FROM entries WHERE source_id=? AND node_id=? AND directory=1", w.SourceID, w.NodeID).Scan(&w.Path); err != nil {
 			return Watch{}, errors.New("监控目录不存在")
 		}
 	}
 	if w.IntervalMinutes < 1 || w.IntervalMinutes > 10080 {
 		return Watch{}, errors.New("检查间隔需要在 1 至 10080 分钟之间")
 	}
-	w.DownloadDir = strings.TrimSpace(w.DownloadDir)
-	if w.DownloadDir == "" {
-		settings, err := s.store.Settings()
-		if err != nil {
-			return Watch{}, err
-		}
-		w.DownloadDir = settings.DownloadDir
-	}
-	if !filepath.IsAbs(w.DownloadDir) {
-		return Watch{}, errors.New("请选择完整的下载目录路径")
-	}
-	w.DownloadDir = filepath.Clean(w.DownloadDir)
-	if err = os.MkdirAll(w.DownloadDir, 0700); err != nil {
-		return Watch{}, err
-	}
-	probe, err := os.CreateTemp(w.DownloadDir, ".sharelink-watch-check-*")
+	catJSON, err := json.Marshal(w.Categories)
 	if err != nil {
-		return Watch{}, errors.New("下载目录不可写")
-	}
-	probe.Close()
-	_ = os.Remove(probe.Name())
-	var duplicates int
-	if err = s.store.DB.QueryRow("SELECT count(*) FROM watches WHERE source_id=? AND node_id=? AND download_dir=? COLLATE NOCASE AND id<>?", w.SourceID, w.NodeID, w.DownloadDir, w.ID).Scan(&duplicates); err != nil {
 		return Watch{}, err
 	}
-	if duplicates > 0 {
-		return Watch{}, errors.New("该目录已有相同保存位置的监控")
-	}
+
 	if w.ID == "" {
 		w.ID = newID()
-		_, err = s.store.DB.Exec("INSERT INTO watches(id,source_id,node_id,path,download_dir,interval_minutes,enabled,include_existing,name,pattern,use_regex,match_target,path_template) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", w.ID, w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting, w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate)
+		_, err = s.store.DB.Exec(
+			`INSERT INTO watches(id,source_id,node_id,path,download_dir,interval_minutes,enabled,include_existing,name,pattern,use_regex,match_target,path_template,exclude_pattern,min_size,max_size,categories) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			w.ID, w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting,
+			w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate, w.ExcludePattern, w.MinSize, w.MaxSize, string(catJSON),
+		)
 	} else {
 		old, readErr := s.store.Watch(w.ID)
 		if readErr != nil {
 			return Watch{}, errors.New("监控规则不存在")
 		}
-		reset := old.SourceID != w.SourceID || old.NodeID != w.NodeID || old.Pattern != w.Pattern || old.UseRegex != w.UseRegex || old.MatchTarget != w.MatchTarget
+		reset := old.SourceID != w.SourceID ||
+			old.NodeID != w.NodeID ||
+			old.Pattern != w.Pattern ||
+			old.ExcludePattern != w.ExcludePattern ||
+			old.UseRegex != w.UseRegex ||
+			old.MatchTarget != w.MatchTarget ||
+			old.MinSize != w.MinSize ||
+			old.MaxSize != w.MaxSize ||
+			!categoriesEqual(old.Categories, w.Categories)
 		tx, beginErr := s.store.DB.Begin()
 		if beginErr != nil {
 			return Watch{}, beginErr
 		}
 		defer tx.Rollback()
-		_, err = tx.Exec("UPDATE watches SET source_id=?,node_id=?,path=?,download_dir=?,interval_minutes=?,enabled=?,include_existing=?,name=?,pattern=?,use_regex=?,match_target=?,path_template=?,error='' WHERE id=?", w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting, w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate, w.ID)
+		_, err = tx.Exec(
+			`UPDATE watches SET source_id=?,node_id=?,path=?,download_dir=?,interval_minutes=?,enabled=?,include_existing=?,name=?,pattern=?,use_regex=?,match_target=?,path_template=?,exclude_pattern=?,min_size=?,max_size=?,categories=?,error='' WHERE id=?`,
+			w.SourceID, w.NodeID, w.Path, w.DownloadDir, w.IntervalMinutes, w.Enabled, w.IncludeExisting,
+			w.Name, w.Pattern, w.UseRegex, w.MatchTarget, w.PathTemplate, w.ExcludePattern, w.MinSize, w.MaxSize, string(catJSON), w.ID,
+		)
 		if err == nil && reset {
 			_, err = tx.Exec("DELETE FROM watch_seen WHERE watch_id=?", w.ID)
 			if err == nil {
@@ -184,6 +238,10 @@ func (s *Service) saveWatchLocked(w Watch) (Watch, error) {
 }
 
 func (s *Service) WatchAction(id, action string) error {
+	return s.watchActionInternal(id, action, true)
+}
+
+func (s *Service) watchActionInternal(id, action string, emitEvent bool) error {
 	s.mu.Lock()
 	w, err := s.store.Watch(id)
 	if err != nil {
@@ -205,10 +263,86 @@ func (s *Service) WatchAction(id, action string) error {
 		err = errors.New("未知的监控操作")
 	}
 	s.mu.Unlock()
+	if err == nil && emitEvent {
+		s.emit("watches:changed", nil)
+	}
 	if err == nil && (action == "resume" || action == "scan") {
-		return s.Scan(w.SourceID)
+		w.Enabled = true
+		return s.triggerWatchScan(w)
 	}
 	return err
+}
+
+func (s *Service) BatchWatchAction(ids []string, action string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, id := range ids {
+		if err := s.watchActionInternal(id, action, false); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.emit("watches:changed", nil)
+	return firstErr
+}
+
+func (s *Service) DuplicateWatch(id string) (Watch, error) {
+	orig, err := s.store.Watch(id)
+	if err != nil {
+		return Watch{}, errors.New("监控规则不存在")
+	}
+	clone := orig
+	clone.ID = ""
+	if clone.Name != "" {
+		clone.Name = clone.Name + " (副本)"
+		if runes := []rune(clone.Name); len(runes) > 120 {
+			clone.Name = string(runes[:120])
+		}
+	} else {
+		clone.Name = "副本"
+	}
+	clone.Enabled = false
+	clone.Initialized = false
+	clone.LastCheck = 0
+	clone.LastAttempt = 0
+	clone.LastAdded = 0
+	clone.TotalAdded = 0
+	clone.Error = ""
+	return s.SaveWatch(clone)
+}
+
+func (s *Service) CheckAllWatches() error {
+	watches, err := s.store.Watches()
+	if err != nil {
+		return err
+	}
+	triggeredFull := map[string]bool{}
+	var firstErr error
+	for _, w := range watches {
+		if !w.Enabled {
+			continue
+		}
+		source, sErr := s.store.Source(w.SourceID)
+		if sErr != nil {
+			continue
+		}
+		spec, ok := cloud.DefaultRegistry.Spec(source.Provider)
+		if ok && spec.SupportsSubtree && w.NodeID != "" && source.RootID != "" && w.NodeID != source.RootID {
+			if err := s.scanWatchSubtree(source, w); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if triggeredFull[w.SourceID] {
+			continue
+		}
+		triggeredFull[w.SourceID] = true
+		if err := s.Scan(w.SourceID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Store) watchedFiles(w Watch) ([]Entry, error) {
@@ -251,19 +385,20 @@ func (s *Service) processWatchLocked(w Watch, path string, fresh map[string]clou
 	if err != nil {
 		return err
 	}
-	type version struct {
+	type seenMeta struct {
+		key     string
 		version string
 		size    int64
 	}
-	seen := map[string]version{}
-	rows, err := s.store.DB.Query("SELECT node_id,version,size FROM watch_seen WHERE watch_id=?", w.ID)
+	seen := map[string]seenMeta{}
+	rows, err := s.store.readDB().Query("SELECT node_id,key,version,size FROM watch_seen WHERE watch_id=?", w.ID)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var id string
-		var v version
-		if err = rows.Scan(&id, &v.version, &v.size); err != nil {
+		var v seenMeta
+		if err = rows.Scan(&id, &v.key, &v.version, &v.size); err != nil {
 			rows.Close()
 			return err
 		}
@@ -274,37 +409,76 @@ func (s *Service) processWatchLocked(w Watch, path string, fresh map[string]clou
 	if err != nil {
 		return err
 	}
+
 	ids := []int64{}
-	readable := []Entry{}
+	toUpsert := []Entry{}
+	present := make(map[string]bool, len(files))
 	for _, file := range files {
 		if _, ok := fresh[file.NodeID]; !ok {
 			continue
 		}
-		readable = append(readable, file)
+		present[file.NodeID] = true
 		previous, exists := seen[file.NodeID]
+		changed := !exists || previous.version != file.Version || previous.size != file.Size || previous.key != file.Key
+		if changed {
+			toUpsert = append(toUpsert, file)
+		}
 		if match(file) && (w.Initialized || w.IncludeExisting) && (!exists || previous.version != file.Version || previous.size != file.Size) {
 			ids = append(ids, file.ID)
 		}
 	}
-	result, err := s.queueLocked(ids, &w, func(tx *sql.Tx, r QueueResult) error {
-		stmt, err := tx.Prepare("INSERT INTO watch_seen(watch_id,node_id,key,size,version) VALUES(?,?,?,?,?) ON CONFLICT(watch_id,node_id) DO UPDATE SET key=excluded.key,size=excluded.size,version=excluded.version")
-		if err != nil {
-			return err
+
+	// Prune watch_seen entries for deleted nodes.
+	toDelete := []string{}
+	for nodeID := range seen {
+		if !present[nodeID] {
+			toDelete = append(toDelete, nodeID)
 		}
-		defer stmt.Close()
-		for _, file := range readable {
-			if _, err = stmt.Exec(w.ID, file.NodeID, file.Key, file.Size, file.Version); err != nil {
+	}
+
+	result, err := s.queueLocked(ids, &w, func(tx *sql.Tx, r QueueResult) error {
+		if len(toUpsert) > 0 {
+			stmt, err := tx.Prepare("INSERT INTO watch_seen(watch_id,node_id,key,size,version) VALUES(?,?,?,?,?) ON CONFLICT(watch_id,node_id) DO UPDATE SET key=excluded.key,size=excluded.size,version=excluded.version")
+			if err != nil {
 				return err
 			}
+			defer stmt.Close()
+			for _, file := range toUpsert {
+				if _, err = stmt.Exec(w.ID, file.NodeID, file.Key, file.Size, file.Version); err != nil {
+					return err
+				}
+			}
 		}
-		_, err = tx.Exec("UPDATE watches SET initialized=1,last_check=?,last_added=?,total_added=total_added+?,error='',path=? WHERE id=?", time.Now().Unix(), r.Added, r.Added, path, w.ID)
+		if len(toDelete) > 0 {
+			delStmt, err := tx.Prepare("DELETE FROM watch_seen WHERE watch_id=? AND node_id=?")
+			if err != nil {
+				return err
+			}
+			defer delStmt.Close()
+			for _, nodeID := range toDelete {
+				if _, err = delStmt.Exec(w.ID, nodeID); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = tx.Exec("UPDATE watches SET initialized=1,last_check=?,last_added=?,total_added=total_added+?,error='',path=? WHERE id=?", s.currentTime().Unix(), r.Added, r.Added, path, w.ID)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 	if result.Added > 0 {
-		_ = s.store.Activity(w.SourceID, w.SourceName, "watch", fmt.Sprintf("目录监控：%s，已加入 %d 个下载任务", path, result.Added))
+		msg := fmt.Sprintf("目录监控：%s，已加入 %d 个下载任务", path, result.Added)
+		_ = s.store.Activity(w.SourceID, w.SourceName, "watch", msg)
+		label := w.Name
+		if label == "" {
+			label = w.SourceName
+		}
+		s.notify(NotificationEvent{
+			Kind:  "watch",
+			Title: "目录监控发现新文件",
+			Body:  fmt.Sprintf("%s：已加入 %d 个下载任务", label, result.Added),
+		})
 	}
 	return nil
 }
