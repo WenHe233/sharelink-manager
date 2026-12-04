@@ -250,10 +250,18 @@ type Directory struct {
 	HasChildren bool   `json:"hasChildren"`
 }
 
+type ImportDuplicate struct {
+	URL                string `json:"url"`
+	ExistingSourceID   string `json:"existingSourceId"`
+	ExistingSourceName string `json:"existingSourceName"`
+	TokenDiffers       bool   `json:"tokenDiffers"`
+}
+
 type ImportResult struct {
-	Added      int      `json:"added"`
-	Duplicates int      `json:"duplicates"`
-	Errors     []string `json:"errors"`
+	Added      int               `json:"added"`
+	AddedIDs   []string          `json:"addedIds"`
+	Duplicates []ImportDuplicate `json:"duplicates"`
+	Errors     []string          `json:"errors"`
 }
 
 type QueueResult struct {

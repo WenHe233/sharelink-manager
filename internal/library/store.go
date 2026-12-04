@@ -566,6 +566,114 @@ files=?,folders=?,bytes=?,last_scan=?,last_attempt=? WHERE id=?`,
 	return added, changed, removed, err
 }
 
+// ApplySubtreeScan updates only the indexed entries within rootNodeID's subtree
+// (used by Watch scans when a provider implements cloud.SubtreeScanner) and
+// recomputes folder descendant rollups and source totals atomically.
+func (s *Store) ApplySubtreeScan(source Source, rootNodeID string, sub cloud.ScanResult) (int, int, int, error) {
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var existsCount int
+	if err = tx.QueryRow("SELECT count(*) FROM sources WHERE id=?", source.ID).Scan(&existsCount); err != nil {
+		return 0, 0, 0, err
+	}
+	if existsCount == 0 {
+		return 0, 0, 0, sql.ErrNoRows
+	}
+
+	rows, err := tx.Query(`WITH RECURSIVE branch(node_id) AS (
+ SELECT ?
+ UNION
+ SELECT n.node_id FROM entries n JOIN branch b ON n.parent_id=b.node_id WHERE n.source_id=?
+)
+SELECT node_id,parent_id,name,path,size,key,modified,version,remote_data,hash,url
+FROM entries WHERE source_id=? AND node_id IN (SELECT node_id FROM branch) AND node_id<>?`,
+		rootNodeID, source.ID, source.ID, rootNodeID,
+	)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	type oldNode struct {
+		parent, name, path, key, version, remote, hash, url string
+		size, modified                                      int64
+	}
+	old := map[string]oldNode{}
+	for rows.Next() {
+		var id string
+		var n oldNode
+		if err = rows.Scan(&id, &n.parent, &n.name, &n.path, &n.size, &n.key, &n.modified, &n.version, &n.remote, &n.hash, &n.url); err != nil {
+			rows.Close()
+			return 0, 0, 0, err
+		}
+		old[id] = n
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	stmt, err := tx.Prepare(`INSERT INTO entries(source_id,node_id,parent_id,name,path,directory,size,modified,first_seen,changed,category,key,search_text,version,remote_data,hash,url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(source_id,node_id) DO UPDATE SET parent_id=excluded.parent_id,name=excluded.name,path=excluded.path,directory=excluded.directory,size=excluded.size,modified=excluded.modified,changed=excluded.changed,category=excluded.category,key=excluded.key,search_text=excluded.search_text,version=excluded.version,remote_data=excluded.remote_data,hash=excluded.hash,url=excluded.url`)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer stmt.Close()
+
+	added, changed, removed := 0, 0, 0
+	for _, node := range sub.Nodes {
+		if node.ID == rootNodeID {
+			continue
+		}
+		if node.Version == "" {
+			node.Version = node.Key
+		}
+		previous, exists := old[node.ID]
+		delete(old, node.ID)
+		if exists && previous.parent == node.Parent && previous.name == node.Name && previous.path == node.Path && previous.size == node.Size && previous.key == node.Key && previous.modified == node.Modified && previous.version == node.Version && previous.remote == node.RemoteData && previous.hash == node.Hash && previous.url == node.URL {
+			continue
+		}
+		if exists {
+			changed++
+		} else {
+			added++
+		}
+		if _, err = stmt.Exec(source.ID, node.ID, node.Parent, node.Name, node.Path, node.Directory, node.Size, node.Modified, now, now, category(node.Name, node.Directory), node.Key, strings.ToLower(node.Name+" "+node.Path), node.Version, node.RemoteData, node.Hash, node.URL); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+
+	retained := make(map[string]bool, len(sub.UnreadableIDs))
+	for _, id := range sub.UnreadableIDs {
+		retained[id] = true
+	}
+	for id := range old {
+		if retained[id] {
+			continue
+		}
+		if _, err = tx.Exec("DELETE FROM entries WHERE source_id=? AND node_id=?", source.ID, id); err != nil {
+			return 0, 0, 0, err
+		}
+		removed++
+	}
+
+	if err = recomputeFolderRollupsTx(tx, source.ID); err != nil {
+		return 0, 0, 0, err
+	}
+	var files, folders, totalBytes int64
+	if err = tx.QueryRow("SELECT coalesce(sum(CASE WHEN directory=0 THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN directory=1 THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN directory=0 THEN size ELSE 0 END),0) FROM entries WHERE source_id=?", source.ID).Scan(&files, &folders, &totalBytes); err != nil {
+		return 0, 0, 0, err
+	}
+	if _, err = tx.Exec("UPDATE sources SET files=?,folders=?,bytes=?,last_attempt=? WHERE id=?", files, folders, totalBytes, now, source.ID); err != nil {
+		return 0, 0, 0, err
+	}
+	return added, changed, removed, tx.Commit()
+}
+
 const entryColumns = `e.id,e.source_id,s.name,e.node_id,e.parent_id,e.name,e.path,e.directory,e.size,e.descendant_files,e.descendant_size,e.modified,e.first_seen,e.changed,e.category,e.hash,e.url,e.key,s.url,s.provider,e.version,e.remote_data`
 
 func scanEntry(row scanner) (Entry, error) {

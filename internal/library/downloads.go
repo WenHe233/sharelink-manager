@@ -15,7 +15,6 @@ import (
 	"unicode"
 
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
-	"github.com/WenHe233/sharelink-manager/internal/mega"
 )
 
 const downloadColumns = `id,source_id,source_name,node_id,name,path,directory,relative_path,partial,size,done,status,error,created,updated,key,folder_id,provider,source_url,password,version,remote_data,verification`
@@ -308,7 +307,7 @@ func (s *Service) pump() {
 	if s.ctx.Err() != nil {
 		return
 	}
-	settings, err := s.store.Settings()
+	settings, err := s.store.RawSettings()
 	if err != nil {
 		return
 	}
@@ -348,15 +347,11 @@ func (s *Service) download(ctx context.Context, d Download, proxy string, limite
 	defer s.wg.Done()
 	var err error
 	var client cloud.Provider
-	if d.Provider == cloud.Mega || d.Provider == "" {
-		var legacy *mega.Client
-		legacy, err = s.newClient(proxy)
-		if err == nil {
-			client = &megaProvider{client: legacy, link: mega.Link{ID: d.FolderID}}
-		}
-	} else {
-		client, err = s.provider(Source{ID: d.SourceID, URL: d.SourceURL, Provider: d.Provider, Password: d.Password}, proxy)
+	sourceID := d.SourceID
+	if sourceID == "" {
+		sourceID = d.FolderID
 	}
+	client, err = s.provider(Source{ID: sourceID, URL: d.SourceURL, Provider: d.Provider, Password: d.Password}, proxy)
 	var root *os.Root
 	if err == nil {
 		root, err = os.OpenRoot(d.Directory)
