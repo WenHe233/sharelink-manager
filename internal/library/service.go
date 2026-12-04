@@ -172,15 +172,45 @@ func (s *Service) wake() {
 	}
 }
 
+func (s *Service) buildDownloadProgressPayload() DownloadProgressPayload {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	payload := DownloadProgressPayload{
+		Items: make([]DownloadProgressItem, 0, len(s.running)),
+	}
+	now := time.Now()
+	for id, run := range s.running {
+		speed := int64(0)
+		if now.Sub(run.lastSample) < 2*time.Second && run.status == "downloading" {
+			speed = run.speed
+		}
+		payload.Items = append(payload.Items, DownloadProgressItem{
+			ID:          id,
+			Status:      run.status,
+			Done:        run.done,
+			Size:        run.size,
+			Speed:       speed,
+			VerifyDone:  run.verifyDone,
+			VerifyTotal: run.verifyTotal,
+		})
+		payload.TotalSpeed += speed
+	}
+	payload.Active = len(payload.Items)
+	return payload
+}
+
 func (s *Service) loop() {
 	defer s.wg.Done()
 	settings, err := s.store.RawSettings()
 	s.scanDueWithSources(err == nil && settings.ScanOnStartup)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	progressTicker := time.NewTicker(500 * time.Millisecond)
+	defer progressTicker.Stop()
 	retryTimer := time.NewTimer(time.Hour)
 	retryTimer.Stop()
 	defer retryTimer.Stop()
+	hadActive := false
 	for {
 		s.pump()
 		retryTimer.Stop()
@@ -194,6 +224,12 @@ func (s *Service) loop() {
 			return
 		case <-s.wakeup:
 		case <-retryWake:
+		case <-progressTicker.C:
+			payload := s.buildDownloadProgressPayload()
+			if payload.Active > 0 || hadActive {
+				hadActive = payload.Active > 0
+				s.emit("downloads:progress", payload)
+			}
 		case <-ticker.C:
 			s.scanDue()
 		}

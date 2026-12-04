@@ -20,6 +20,7 @@ var pathVariables = map[string]bool{
 	"share_path": true, "relative_path": true, "watch_name": true,
 	"filename": true, "stem": true, "ext": true,
 	"date": true, "year": true, "month": true, "day": true,
+	"category": true, "modified_date": true, "modified_year": true, "modified_month": true,
 }
 
 func normalizePathTemplate(value string) string {
@@ -68,52 +69,137 @@ func validatePathTemplate(value string) error {
 
 type pathDirectory struct{ id, name string }
 
-// Resolve node IDs rather than splitting remote text paths: a remote name may contain a slash.
-func downloadParents(tx *sql.Tx, e Entry) ([]pathDirectory, error) {
+type sourceDirNode struct {
+	name      string
+	parentID  string
+	component string
+}
+
+type sourceDirGraph struct {
+	rootID string
+	dirs   map[string]sourceDirNode
+}
+
+// parentPathCache loads each source's directory tree ONCE per batch queue operation,
+// eliminating N+1 SQL queries when queueing folders containing thousands of files.
+type parentPathCache struct {
+	sources  map[string]*sourceDirGraph
+	resolved map[string][]pathDirectory // key: sourceID + "\x00" + parentID
+}
+
+func newParentPathCache() *parentPathCache {
+	return &parentPathCache{
+		sources:  map[string]*sourceDirGraph{},
+		resolved: map[string][]pathDirectory{},
+	}
+}
+
+func (c *parentPathCache) loadSource(q interface {
+	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
+}, sourceID string) (*sourceDirGraph, error) {
+	if g, ok := c.sources[sourceID]; ok {
+		return g, nil
+	}
 	var rootID string
-	if err := tx.QueryRow("SELECT root_id FROM sources WHERE id=?", e.SourceID).Scan(&rootID); err != nil {
+	if err := q.QueryRow("SELECT root_id FROM sources WHERE id=?", sourceID).Scan(&rootID); err != nil {
+		return nil, err
+	}
+	rows, err := q.Query("SELECT node_id,parent_id,name FROM entries WHERE source_id=? AND directory=1", sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	dirs := map[string]sourceDirNode{}
+	siblingCounts := map[string]map[string]int{} // parentID -> lower(safeName) -> count
+	for rows.Next() {
+		var nodeID, parentID, name string
+		if err = rows.Scan(&nodeID, &parentID, &name); err != nil {
+			return nil, err
+		}
+		safe := SafeName(name)
+		dirs[nodeID] = sourceDirNode{name: name, parentID: parentID, component: safe}
+		lower := strings.ToLower(safe)
+		if siblingCounts[parentID] == nil {
+			siblingCounts[parentID] = map[string]int{}
+		}
+		siblingCounts[parentID][lower]++
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	for id, node := range dirs {
+		if siblingCounts[node.parentID][strings.ToLower(node.component)] > 1 {
+			node.component += " [" + SafeName(id) + "]"
+			dirs[id] = node
+		}
+	}
+	g := &sourceDirGraph{rootID: rootID, dirs: dirs}
+	c.sources[sourceID] = g
+	return g, nil
+}
+
+func (c *parentPathCache) parentsFor(q interface {
+	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
+}, e Entry) ([]pathDirectory, error) {
+	cacheKey := e.SourceID + "\x00" + e.ParentID
+	if cached, ok := c.resolved[cacheKey]; ok {
+		return cached, nil
+	}
+	g, err := c.loadSource(q, e.SourceID)
+	if err != nil {
 		return nil, err
 	}
 	parents := []pathDirectory{}
 	seen := map[string]bool{}
-	for parent := e.ParentID; parent != rootID; {
+	for parent := e.ParentID; parent != g.rootID; {
 		if parent == "" || seen[parent] || len(parents) >= 256 {
 			return nil, errors.New("下载文件的目录层级无效，请重新扫描来源")
 		}
 		seen[parent] = true
-		var name, next string
-		if err := tx.QueryRow("SELECT name,parent_id FROM entries WHERE source_id=? AND node_id=? AND directory=1", e.SourceID, parent).Scan(&name, &next); err != nil {
+		node, ok := g.dirs[parent]
+		if !ok {
 			return nil, errors.New("下载文件的父目录不存在，请重新扫描来源")
 		}
-		component := SafeName(name)
-		rows, err := tx.Query("SELECT node_id,name FROM entries WHERE source_id=? AND parent_id=? AND directory=1", e.SourceID, next)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var siblingID, siblingName string
-			if err = rows.Scan(&siblingID, &siblingName); err != nil {
-				break
-			}
-			if siblingID != parent && strings.EqualFold(SafeName(siblingName), component) {
-				component += " [" + SafeName(parent) + "]"
-				break
-			}
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		parents = append(parents, pathDirectory{parent, component})
-		parent = next
+		parents = append(parents, pathDirectory{id: parent, name: node.component})
+		parent = node.parentID
 	}
 	for i, j := 0, len(parents)-1; i < j; i, j = i+1, j-1 {
 		parents[i], parents[j] = parents[j], parents[i]
 	}
+	c.resolved[cacheKey] = parents
 	return parents, nil
+}
+
+// Resolve node IDs rather than splitting remote text paths: a remote name may contain a slash.
+func downloadParents(tx *sql.Tx, e Entry) ([]pathDirectory, error) {
+	return newParentPathCache().parentsFor(tx, e)
+}
+
+func providerFolderLabel(providerID string) string {
+	switch strings.ToLower(strings.TrimSpace(providerID)) {
+	case "", cloud.ProviderMEGA:
+		return "MEGA"
+	case cloud.ProviderOneDrive, "onedrive":
+		return "OneDrive"
+	case cloud.ProviderOneDrivePersonal:
+		return "OneDrive Personal"
+	case cloud.ProviderGDrive:
+		return "Google Drive"
+	case cloud.ProviderNextcloud:
+		return "Nextcloud"
+	case cloud.ProviderOpenList:
+		return "OpenList"
+	case cloud.ProviderWebDAV:
+		return "WebDAV"
+	default:
+		if spec, ok := cloud.DefaultRegistry.Spec(providerID); ok && spec.DisplayName != "" {
+			return SafeName(spec.DisplayName)
+		}
+		return SafeName(providerID)
+	}
 }
 
 func renderDownloadPath(template string, e Entry, parents []pathDirectory, w *Watch, now time.Time) (string, error) {
@@ -140,16 +226,32 @@ func renderDownloadPath(template string, e Entry, parents []pathDirectory, w *Wa
 			watchName = fallback
 		}
 	}
-	provider := "MEGA"
-	if e.Provider == cloud.OneDrive {
-		provider = "OneDrive"
+	provider := providerFolderLabel(e.Provider)
+	cat := strings.TrimSpace(e.Category)
+	if cat == "" {
+		cat = category(e.Name, e.Directory)
+	}
+	modTime := now
+	if e.Modified > 0 {
+		modTime = time.Unix(e.Modified, 0).In(now.Location())
 	}
 	ext := filepath.Ext(e.Name)
 	values := map[string]string{
-		"source_name": SafeName(e.SourceName), "source_id": SafeName(e.SourceID), "provider": provider,
-		"filename": SafeName(e.Name), "stem": SafeName(strings.TrimSuffix(e.Name, ext)), "ext": ext,
-		"watch_name": SafeName(watchName), "date": now.Format("2006-01-02"),
-		"year": now.Format("2006"), "month": now.Format("01"), "day": now.Format("02"),
+		"source_name":    SafeName(e.SourceName),
+		"source_id":      SafeName(e.SourceID),
+		"provider":       provider,
+		"filename":       SafeName(e.Name),
+		"stem":           SafeName(strings.TrimSuffix(e.Name, ext)),
+		"ext":            ext,
+		"watch_name":     SafeName(watchName),
+		"date":           now.Format("2006-01-02"),
+		"year":           now.Format("2006"),
+		"month":          now.Format("01"),
+		"day":            now.Format("02"),
+		"category":       SafeName(cat),
+		"modified_date":  modTime.Format("2006-01-02"),
+		"modified_year":  modTime.Format("2006"),
+		"modified_month": modTime.Format("01"),
 	}
 	parts := []string{}
 	for _, part := range strings.Split(normalizePathTemplate(template), "/") {
@@ -172,7 +274,7 @@ func renderDownloadPath(template string, e Entry, parents []pathDirectory, w *Wa
 
 // Preview uses the same renderer as queueing; it never reserves a path or creates a download.
 func (s *Service) PreviewDownloadPath(template string, entryID int64, watchName string) (string, error) {
-	e := Entry{SourceName: "示例分享", SourceID: "abcdefgh", Name: "示例文件.pdf"}
+	e := Entry{SourceName: "示例分享", SourceID: "abcdefgh", Name: "示例文件.pdf", Category: "document", Modified: time.Now().Unix()}
 	parents := []pathDirectory{{"example", "示例目录"}, {"child", "子目录"}}
 	var w *Watch
 	if watchName != "" {
@@ -194,12 +296,7 @@ func (s *Service) PreviewDownloadPath(template string, entryID int64, watchName 
 			}
 			e = files[0]
 		}
-		tx, err := s.store.DB.Begin()
-		if err != nil {
-			return "", err
-		}
-		defer tx.Rollback()
-		parents, err = downloadParents(tx, e)
+		parents, err = newParentPathCache().parentsFor(s.store.readDB(), e)
 		if err != nil {
 			return "", err
 		}
