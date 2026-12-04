@@ -12,6 +12,85 @@ import (
 	"time"
 )
 
+// DefaultScanInlineRetryBudget is the maximum server Retry-After delay that Scan
+// operations wait out inline before aborting with a TransferError.
+const DefaultScanInlineRetryBudget = 60 * time.Second
+
+// ScanOptions configures optional scan execution policies.
+type ScanOptions struct {
+	InlineRetryBudget time.Duration
+}
+
+type inlineRetryBudgetKey struct{}
+
+// WithInlineRetryBudget attaches an inline Retry-After wait budget to ctx.
+// Scan operations use this to wait out brief rate-limit delays (e.g. <= 60s)
+// without aborting the entire scan, while downloads leave the budget unset (0)
+// so TransferError{NotBefore} is returned immediately to free download slots.
+func WithInlineRetryBudget(ctx context.Context, maxWait time.Duration) context.Context {
+	if maxWait < 0 {
+		maxWait = 0
+	}
+	return context.WithValue(ctx, inlineRetryBudgetKey{}, maxWait)
+}
+
+// EnsureInlineRetryBudget sets maxWait on ctx only if the caller has not already
+// explicitly configured an inline retry budget (including 0 to disable waiting).
+func EnsureInlineRetryBudget(ctx context.Context, maxWait time.Duration) context.Context {
+	if ctx == nil {
+		return WithInlineRetryBudget(context.Background(), maxWait)
+	}
+	if _, ok := ctx.Value(inlineRetryBudgetKey{}).(time.Duration); ok {
+		return ctx
+	}
+	return WithInlineRetryBudget(ctx, maxWait)
+}
+
+// InlineRetryBudget returns the inline Retry-After budget configured on ctx (0 if unset).
+func InlineRetryBudget(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	if d, ok := ctx.Value(inlineRetryBudgetKey{}).(time.Duration); ok && d > 0 {
+		return d
+	}
+	return 0
+}
+
+// WaitRetryAfter checks whether a Retry-After header specifies a future cooldown
+// and waits inline if it fits within ctx's InlineRetryBudget.
+//
+// Return values:
+//   - waited=true, notBefore=0, err=nil: caller waited out the cooldown and may retry immediately.
+//   - waited=false, notBefore>0, err=nil: cooldown exceeds inline budget (or inline waiting disabled); caller should abort and return TransferError{NotBefore: notBefore}.
+//   - waited=false, notBefore=0, err=nil: Retry-After is absent, invalid, or not in the future.
+//   - err!=nil: ctx was canceled or expired while waiting.
+func WaitRetryAfter(ctx context.Context, retryAfter string, now time.Time) (waited bool, notBefore int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	deadline := RetryAfter(retryAfter, now)
+	if deadline <= now.Unix() {
+		return false, 0, nil
+	}
+	budget := InlineRetryBudget(ctx)
+	wait := time.Unix(deadline, 0).Sub(now)
+	if wait < 0 {
+		wait = 0
+	}
+	if budget <= 0 || wait > budget {
+		return false, deadline, nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, deadline, ctx.Err()
+	case <-timer.C:
+		return true, 0, nil
+	}
+}
+
 // TransferError keeps retry decisions independent of translated error messages.
 type TransferError struct {
 	Kind      string
@@ -83,11 +162,21 @@ func RetryAfter(value string, now time.Time) int64 {
 	return 0
 }
 
-type DownloadOptions struct{ Limiter *BandwidthLimiter }
+type DownloadOptions struct {
+	Limiter        *BandwidthLimiter
+	VerifyProgress func(done, total int64)
+}
 
 func DownloadLimiter(options []DownloadOptions) *BandwidthLimiter {
 	if len(options) > 0 {
 		return options[0].Limiter
+	}
+	return nil
+}
+
+func DownloadVerifyProgress(options []DownloadOptions) func(done, total int64) {
+	if len(options) > 0 && options[0].VerifyProgress != nil {
+		return options[0].VerifyProgress
 	}
 	return nil
 }
