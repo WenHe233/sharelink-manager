@@ -867,18 +867,33 @@
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 22%, transparent);
   }
 
+  .search-field > svg,
+  .search-field > kbd,
+  .search-field > button {
+    flex-shrink: 0;
+  }
+
   .search-field input {
+    flex: 1;
     min-width: 0;
     width: 100%;
+    padding-right: 8px;
     border: 0;
     background: none;
     outline: 0;
     font-size: 13px;
     color: var(--foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .search-field input#file-search {
+    padding-right: 10px;
   }
 
   .search-field input::placeholder {
     color: var(--subtle-foreground);
+    text-overflow: ellipsis;
   }
 
   .search-field button {
@@ -3438,10 +3453,46 @@
     flex-shrink: 0;
   }
 
-  .download-stats section > span {
+  .download-stats section > span,
+  .download-stats .download-stat-label {
     display: block;
     font-size: 12px;
     color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+
+  .download-stat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .download-stat-header .status-pill {
+    height: 22px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 1120px) {
+    .download-stats {
+      gap: 10px;
+    }
+
+    .download-stats > div {
+      gap: 10px;
+      padding: 13px 14px;
+    }
+
+    .download-stat-icon {
+      width: 36px;
+      height: 36px;
+    }
   }
 
   .download-stats strong {

@@ -860,18 +860,20 @@ export function DownloadsView({
             <Gauge size={20} />
           </span>
           <section className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-2">
-              <span>当前下载速度</span>
+            <div className="download-stat-header">
+              <span className="download-stat-label shrink-0 whitespace-nowrap">
+                当前下载速度
+              </span>
               <button
                 type="button"
                 className={cn(
-                  "status-pill cursor-pointer transition-opacity hover:opacity-85",
+                  "status-pill shrink-0 whitespace-nowrap cursor-pointer transition-opacity hover:opacity-85",
                   speedLimitKiBps === 0 && "badge-muted",
                 )}
                 onClick={openSpeedDialog}
                 title="点击快捷调整或前往设置修改下载限速"
               >
-                <SlidersHorizontal size={12} />
+                <SlidersHorizontal size={11} />
                 {formatSpeedLimit(speedLimitKiBps)}
               </button>
             </div>
