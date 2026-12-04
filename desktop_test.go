@@ -10,12 +10,20 @@ import (
 )
 
 type fakeTray struct {
-	available bool
-	closes    atomic.Int32
+	available     bool
+	closes        atomic.Int32
+	lastTooltip   atomic.Value
+	notifications atomic.Int32
+	lastNotifErr  atomic.Bool
 }
 
-func (t *fakeTray) Available() bool { return t.available }
-func (t *fakeTray) Close()          { t.closes.Add(1) }
+func (t *fakeTray) Available() bool           { return t.available }
+func (t *fakeTray) SetTooltip(text string)    { t.lastTooltip.Store(text) }
+func (t *fakeTray) ShowNotification(_, _ string, isError bool) {
+	t.notifications.Add(1)
+	t.lastNotifErr.Store(isError)
+}
+func (t *fakeTray) Close() { t.closes.Add(1) }
 
 func TestClosePromptRememberAndExplicitExit(t *testing.T) {
 	service, err := library.NewService(t.TempDir())
@@ -110,5 +118,25 @@ func TestRememberDisabledAndBrowserMode(t *testing.T) {
 	}
 	if err := a.ResolveClose("unknown", true); err == nil {
 		t.Fatal("invalid close action accepted")
+	}
+}
+
+func TestTrayTooltipAndNotificationWiring(t *testing.T) {
+	ft := &fakeTray{available: true}
+	a := &App{desktopEnabled: true, tray: ft}
+	a.handleServiceEvent("downloads:progress", library.DownloadProgressPayload{
+		Active:     2,
+		TotalSpeed: 5 * 1024 * 1024,
+	})
+	if got, _ := ft.lastTooltip.Load().(string); got != "sharelink-manager — 2 个下载中 · 5.0 MB/s" {
+		t.Fatalf("unexpected active tray tooltip: %q", got)
+	}
+	a.handleServiceEvent("downloads:progress", library.DownloadProgressPayload{Active: 0, TotalSpeed: 0})
+	if got, _ := ft.lastTooltip.Load().(string); got != "sharelink-manager" {
+		t.Fatalf("unexpected idle tray tooltip: %q", got)
+	}
+	a.handleNotification(library.NotificationEvent{Kind: "error", Title: "错误", Body: "失败", IsError: true})
+	if ft.notifications.Load() != 1 || !ft.lastNotifErr.Load() {
+		t.Fatal("notification not forwarded to tray")
 	}
 }
