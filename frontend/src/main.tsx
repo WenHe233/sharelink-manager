@@ -2,11 +2,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { Toaster } from "sonner";
 import App from "./App";
-import "./styles.css";
-import "./readability.css";
-import "./v11.css";
-import "./v12.css";
-import "./download-rules.css";
+import "./styles/tokens.css";
+import "./styles/base.css";
+import "./styles/components.css";
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },

@@ -1,0 +1,354 @@
+@import "tailwindcss";
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-status-success: var(--status-success-fg);
+  --color-status-info: var(--status-info-fg);
+  --color-status-warning: var(--status-warning-fg);
+  --color-status-danger: var(--status-danger-fg);
+  --font-sans: var(--font-sans-stack);
+  --font-mono: var(--font-mono-stack);
+}
+
+:root {
+  color-scheme: light;
+
+  /* Typography */
+  --font-sans-stack:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono-stack: "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  /* Layout & Geometry */
+  --sidebar-width: 232px;
+  --header-height: 52px;
+  --radius: 0.625rem;
+
+  /* Density Tokens (Comfortable default) */
+  --row-height: 58px;
+  --source-row-height: 64px;
+  --card-pad: 18px;
+  --download-pad-y: 15px;
+  --download-pad-x: 20px;
+  --download-min-height: 124px;
+  --watch-pad-y: 16px;
+  --watch-pad-x: 20px;
+  --activity-pad-y: 15px;
+  --icon-box-size: 36px;
+  --icon-box-lg: 44px;
+  --sidebar-item-py: 9px;
+  --tree-row-height: 32px;
+
+  /* Brand & Surface Palette — Warm Off-White & Sage Green (WCAG AA >= 4.5:1) */
+  --canvas: #fafbf9;
+  --sidebar: #f3f5ef;
+  --background: #ffffff;
+  --foreground: #222924;
+  --primary: #263d31;
+  --primary-foreground: #ffffff;
+  --secondary: #e8efe2;
+  --secondary-foreground: #2e4231;
+  --accent: #eaf1e5;
+  --accent-foreground: #244230;
+  --muted: #f4f6f1;
+  --muted-foreground: #556150;
+  --subtle-foreground: #5e6a59;
+  --border: #e2e7dd;
+  --input: #cdd5c7;
+  --ring: #5a8453;
+  --destructive: #b83a3a;
+  --destructive-foreground: #ffffff;
+  --green: #2f6241;
+  --green-light: #e5efe0;
+  --selected-row: #edf4e7;
+
+  /* Navigation & Brand Mark */
+  --nav-active-bg: #dfe9cc;
+  --nav-active-fg: #264224;
+  --brand-bg: #d7e6be;
+  --brand-border: #c2d4a7;
+  --brand-fg: #2b4c28;
+
+  /* Interactive Controls & Scrollbars */
+  --control-border: #b3bfa9;
+  --control-checked-bg: #3b6c41;
+  --control-track-bg: #c2ccb9;
+  --control-thumb: #ffffff;
+  --scrollbar-thumb: #c0c8ba;
+  --scrollbar-thumb-hover: #9ca795;
+  --selection-bg: #cce5bf;
+  --selection-fg: #1c2c1e;
+  --dashed-border: #c6d0bc;
+  --dashed-border-hover: #93a884;
+
+  /* Semantic Status Tokens (all fg/bg >= 6.5:1) */
+  --status-success-bg: #e6f3e6;
+  --status-success-fg: #1f5c35;
+  --status-success-border: #bcdab9;
+
+  --status-info-bg: #e7f0fb;
+  --status-info-fg: #1e4e8c;
+  --status-info-border: #bed4f0;
+
+  --status-warning-bg: #fdf3dc;
+  --status-warning-fg: #7c4d08;
+  --status-warning-border: #ebd094;
+
+  --status-danger-bg: #fdeceb;
+  --status-danger-fg: #9e2a2b;
+  --status-danger-border: #f2c4c0;
+
+  --status-muted-bg: #eef1eb;
+  --status-muted-fg: #4d5848;
+  --status-muted-border: #d8dfd2;
+
+  /* File Category Icons (all fg/bg >= 5.1:1) */
+  --file-other-bg: #eff2ec;
+  --file-other-border: #dfe5da;
+  --file-other-fg: #4c5b48;
+
+  --file-folder-bg: #f7f1dd;
+  --file-folder-border: #e8deb9;
+  --file-folder-fg: #7d611b;
+
+  --file-document-bg: #eaf1fb;
+  --file-document-border: #d2e1f5;
+  --file-document-fg: #2b5b96;
+
+  --file-image-bg: #f1ebf8;
+  --file-image-border: #dfd2ef;
+  --file-image-fg: #664596;
+
+  --file-video-bg: #fbede3;
+  --file-video-border: #f0d4c0;
+  --file-video-fg: #964a1c;
+
+  --file-audio-bg: #f9eaf0;
+  --file-audio-border: #edd0dc;
+  --file-audio-fg: #8f385d;
+
+  --file-archive-bg: #e8f2e5;
+  --file-archive-border: #d1e3cc;
+  --file-archive-fg: #356436;
+
+  --file-code-bg: #e6f3f2;
+  --file-code-border: #c9e4e2;
+  --file-code-fg: #1e6363;
+
+  /* Source Color Palette */
+  --source-dot-0: #6c964d;
+  --source-dot-1: #b5883e;
+  --source-dot-2: #5274ad;
+  --source-dot-3: #9c628d;
+  --source-dot-4: #4d9189;
+
+  --source-bg-0: #e9f2df;
+  --source-fg-0: #385e2a;
+  --source-bg-1: #f6eedb;
+  --source-fg-1: #7a5819;
+  --source-bg-2: #e9eff9;
+  --source-fg-2: #2d5187;
+  --source-bg-3: #f5ebf2;
+  --source-fg-3: #763e67;
+  --source-bg-4: #e6f2ef;
+  --source-fg-4: #24635c;
+
+  /* Progress Bars */
+  --progress-track: #e8ede4;
+  --progress-active: #477d4e;
+  --progress-retry: #c78312;
+  --progress-verifying: #2c68ad;
+  --progress-error: #b83a3a;
+  --progress-paused: #85927f;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgb(22 36 25 / 0.05);
+  --shadow: 0 2px 8px rgb(22 36 25 / 0.05);
+  --shadow-lg: 0 12px 32px rgb(16 28 19 / 0.14);
+  --overlay-backdrop: rgb(16 24 18 / 0.38);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Surface & Text Palette — Deep Forest Charcoal & Soft Sage (WCAG AA >= 4.5:1) */
+  --canvas: #181f1a;
+  --sidebar: #1d241f;
+  --background: #212923;
+  --foreground: #e6ece4;
+  --primary: #b3d4a2;
+  --primary-foreground: #18261a;
+  --secondary: #2e3c30;
+  --secondary-foreground: #cfe2c9;
+  --accent: #303d33;
+  --accent-foreground: #d4e6cf;
+  --muted: #28312a;
+  --muted-foreground: #a5b1a1;
+  --subtle-foreground: #95a291;
+  --border: #344036;
+  --input: #465448;
+  --ring: #8cb67d;
+  --destructive: #bf3d3d;
+  --destructive-foreground: #ffffff;
+  --green: #a6cf95;
+  --green-light: #283b27;
+  --selected-row: #273a27;
+
+  /* Navigation & Brand Mark */
+  --nav-active-bg: #2e4529;
+  --nav-active-fg: #cde7c1;
+  --brand-bg: #2c4029;
+  --brand-border: #3d5739;
+  --brand-fg: #b8dcab;
+
+  /* Interactive Controls & Scrollbars */
+  --control-border: #5a6b5b;
+  --control-checked-bg: #79a96d;
+  --control-track-bg: #445246;
+  --control-thumb: #f3f7f1;
+  --scrollbar-thumb: #465347;
+  --scrollbar-thumb-hover: #5e6f5f;
+  --selection-bg: #3a5937;
+  --selection-fg: #eaf3e7;
+  --dashed-border: #435244;
+  --dashed-border-hover: #6c8765;
+
+  /* Semantic Status Tokens (all fg/bg >= 6.6:1, distinct hues) */
+  --status-success-bg: #1f3524;
+  --status-success-fg: #9be0a8;
+  --status-success-border: #31543a;
+
+  --status-info-bg: #1d2f44;
+  --status-info-fg: #93c5fd;
+  --status-info-border: #2e4a6b;
+
+  --status-warning-bg: #382b15;
+  --status-warning-fg: #f5cb75;
+  --status-warning-border: #5c4620;
+
+  --status-danger-bg: #3d2022;
+  --status-danger-fg: #f7a1a1;
+  --status-danger-border: #663336;
+
+  --status-muted-bg: #2a332c;
+  --status-muted-fg: #b0bcb0;
+  --status-muted-border: #3d4a3f;
+
+  /* File Category Icons (all fg/bg >= 6.5:1) */
+  --file-other-bg: #2a332c;
+  --file-other-border: #3b473e;
+  --file-other-fg: #b3bfb0;
+
+  --file-folder-bg: #37301c;
+  --file-folder-border: #524628;
+  --file-folder-fg: #e4c46a;
+
+  --file-document-bg: #1f2e42;
+  --file-document-border: #2e4563;
+  --file-document-fg: #8fc0f7;
+
+  --file-image-bg: #2f2640;
+  --file-image-border: #473961;
+  --file-image-fg: #c6a9f0;
+
+  --file-video-bg: #3d281c;
+  --file-video-border: #5c3b28;
+  --file-video-fg: #f0ad7e;
+
+  --file-audio-bg: #3d2330;
+  --file-audio-border: #5c3448;
+  --file-audio-fg: #ea98b8;
+
+  --file-archive-bg: #223624;
+  --file-archive-border: #335237;
+  --file-archive-fg: #99d197;
+
+  --file-code-bg: #1d3536;
+  --file-code-border: #2b5052;
+  --file-code-fg: #7fd6d4;
+
+  /* Source Color Palette */
+  --source-dot-0: #95be75;
+  --source-dot-1: #dfb66b;
+  --source-dot-2: #8ab0e6;
+  --source-dot-3: #d19ac2;
+  --source-dot-4: #81c7be;
+
+  --source-bg-0: #263824;
+  --source-fg-0: #a9d494;
+  --source-bg-1: #372f1d;
+  --source-fg-1: #e5c377;
+  --source-bg-2: #1f2e42;
+  --source-fg-2: #96c3f7;
+  --source-bg-3: #362535;
+  --source-fg-3: #dba6cd;
+  --source-bg-4: #1e3533;
+  --source-fg-4: #88d1c8;
+
+  /* Progress Bars */
+  --progress-track: #2e3930;
+  --progress-active: #87b87a;
+  --progress-retry: #e5a93c;
+  --progress-verifying: #6ba8eb;
+  --progress-error: #dc6b6b;
+  --progress-paused: #6f7e6c;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.25);
+  --shadow: 0 2px 10px rgb(0 0 0 / 0.28);
+  --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.52);
+  --overlay-backdrop: rgb(6 10 7 / 0.62);
+}
+
+[data-density="comfortable"] {
+  --row-height: 58px;
+  --source-row-height: 64px;
+  --card-pad: 18px;
+  --download-pad-y: 15px;
+  --download-pad-x: 20px;
+  --download-min-height: 124px;
+  --watch-pad-y: 16px;
+  --watch-pad-x: 20px;
+  --activity-pad-y: 15px;
+  --icon-box-size: 36px;
+  --icon-box-lg: 44px;
+  --sidebar-item-py: 9px;
+  --tree-row-height: 32px;
+}
+
+[data-density="compact"] {
+  --row-height: 44px;
+  --source-row-height: 52px;
+  --card-pad: 14px;
+  --download-pad-y: 10px;
+  --download-pad-x: 16px;
+  --download-min-height: 94px;
+  --watch-pad-y: 11px;
+  --watch-pad-x: 16px;
+  --activity-pad-y: 10px;
+  --icon-box-size: 30px;
+  --icon-box-lg: 36px;
+  --sidebar-item-py: 7px;
+  --tree-row-height: 28px;
+}
+
+@media (max-width: 1120px) {
+  :root {
+    --sidebar-width: 206px;
+  }
+}
