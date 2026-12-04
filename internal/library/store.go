@@ -897,7 +897,9 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 	case "newest":
 		order = "e.first_seen DESC,e.id DESC"
 	case "size":
-		order = "e.size DESC,e.id"
+		order = "CASE WHEN e.directory=1 THEN e.descendant_size ELSE e.size END DESC,e.id"
+	case "size_asc", "size-asc":
+		order = "CASE WHEN e.directory=1 THEN e.descendant_size ELSE e.size END ASC,e.id"
 	case "modified":
 		order = "e.modified DESC,e.id"
 	case "changed":

@@ -210,3 +210,51 @@ func TestPartialScanRetainsOldEntriesUntilComplete(t *testing.T) {
 		t.Fatalf("recovery %+v", current)
 	}
 }
+
+func TestSearchSortSizeOrdersFoldersByDescendantSize(t *testing.T) {
+	s := testStore(t)
+	source := addSource(t, s, "sizesort")
+	folder := mega.Folder{
+		ID:   "root0000",
+		Name: "根",
+		Nodes: []mega.Node{
+			{ID: "dir_small", Parent: "root0000", Name: "其他自制", Path: "其他自制", Directory: true},
+			{ID: "dir_large", Parent: "root0000", Name: "成品", Path: "成品", Directory: true},
+			{ID: "dir_mid", Parent: "root0000", Name: "换图", Path: "换图", Directory: true},
+			{ID: "f_root", Parent: "root0000", Name: "大单文件.epub", Path: "大单文件.epub", Size: 5000, Key: "k"},
+			{ID: "f_s1", Parent: "dir_small", Name: "a.epub", Path: "其他自制/a.epub", Size: 2000, Key: "k"},
+			{ID: "f_l1", Parent: "dir_large", Name: "b.epub", Path: "成品/b.epub", Size: 10000, Key: "k"},
+			{ID: "f_l2", Parent: "dir_large", Name: "c.epub", Path: "成品/c.epub", Size: 4000, Key: "k"},
+			{ID: "f_m1", Parent: "dir_mid", Name: "d.epub", Path: "换图/d.epub", Size: 3500, Key: "k"},
+		},
+	}
+	if _, _, _, err := s.ApplyScan(source, folder); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := s.Search(SearchOptions{SourceID: source.ID, ParentID: "root0000", Sort: "size"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Entries) != 4 {
+		t.Fatalf("expected 4 root entries, got %d", len(res.Entries))
+	}
+	wantDesc := []string{"dir_large", "f_root", "dir_mid", "dir_small"}
+	for i, want := range wantDesc {
+		if res.Entries[i].NodeID != want {
+			t.Fatalf("sort=size pos %d: got %s (dir=%v size=%d descSize=%d), want %s",
+				i, res.Entries[i].NodeID, res.Entries[i].Directory, res.Entries[i].Size, res.Entries[i].DescendantSize, want)
+		}
+	}
+
+	resAsc, err := s.Search(SearchOptions{SourceID: source.ID, ParentID: "root0000", Sort: "size_asc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAsc := []string{"dir_small", "dir_mid", "f_root", "dir_large"}
+	for i, want := range wantAsc {
+		if resAsc.Entries[i].NodeID != want {
+			t.Fatalf("sort=size_asc pos %d: got %s, want %s", i, resAsc.Entries[i].NodeID, want)
+		}
+	}
+}
