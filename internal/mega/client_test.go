@@ -331,3 +331,148 @@ func TestHashcashChallenge(t *testing.T) {
 		t.Fatal("accepted invalid challenge")
 	}
 }
+
+func TestHashcashTimeoutIsRetryableAndRequestDoesNotSleepAfterSolve(t *testing.T) {
+	token := base64.RawURLEncoding.EncodeToString(make([]byte, 48))
+	origTimeout := hashcashTimeout
+	hashcashTimeout = 1 * time.Nanosecond
+	_, err := solveHashcash(context.Background(), "1:0:0:"+token)
+	hashcashTimeout = origTimeout
+	kind, retryable, _ := cloud.Failure(err)
+	if kind != "timeout" || !retryable {
+		t.Fatalf("expected retryable timeout TransferError, got kind=%s retryable=%v err=%v", kind, retryable, err)
+	}
+
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("X-Hashcash", "1:255:0:"+token)
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
+		if r.Header.Get("X-Hashcash") == "" {
+			t.Error("missing solved X-Hashcash header on follow-up request")
+		}
+		_ = json.NewEncoder(w).Encode([]any{map[string]any{"g": "https://example.com/file", "s": 10}})
+	}))
+	defer server.Close()
+
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Endpoint = server.URL
+	start := time.Now()
+	u, sz, err := c.DownloadURL(context.Background(), "abcdefgh", "file0001")
+	elapsed := time.Since(start)
+	if err != nil || u != "https://example.com/file" || sz != 10 {
+		t.Fatalf("hashcash follow-up failed: u=%s sz=%d err=%v", u, sz, err)
+	}
+	if calls != 2 || elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected fast follow-up without 2s retry sleep: calls=%d elapsed=%v", calls, elapsed)
+	}
+}
+
+func TestScanInlineRetryAfterAndDownloadImmediateCooldown(t *testing.T) {
+	share := make([]byte, 16)
+	nodes := []map[string]any{
+		encryptedNode("rootnode", "external", "测试目录", true, share),
+		encryptedNode("file0001", "rootnode", "a.txt", false, share),
+	}
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			// Short Retry-After (~1s)
+			target := time.Now().UTC().Truncate(time.Second).Add(1 * time.Second)
+			if !target.After(time.Now()) {
+				target = target.Add(time.Second)
+			}
+			w.Header().Set("Retry-After", target.Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]any{map[string]any{"f": nodes}})
+	}))
+	defer server.Close()
+
+	c, _ := NewClient("")
+	c.Endpoint = server.URL
+	link, _ := ParseLink("https://mega.nz/folder/abcdefgh#AAAAAAAAAAAAAAAAAAAAAA")
+	folder, err := c.Scan(context.Background(), link)
+	if err != nil || len(folder.Nodes) != 1 || attempts != 2 {
+		t.Fatalf("expected Scan to wait out short Retry-After inline: attempts=%d nodes=%d err=%v", attempts, len(folder.Nodes), err)
+	}
+	if folder.Nodes[0].URL != "https://mega.nz/folder/abcdefgh#AAAAAAAAAAAAAAAAAAAAAA/file/file0001" {
+		t.Fatalf("unexpected node URL: %s", folder.Nodes[0].URL)
+	}
+
+	// DownloadURL has no inline retry budget -> returns TransferError{NotBefore} immediately!
+	attempts = 0
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server2.Close()
+	c.Endpoint = server2.URL
+	_, _, err = c.DownloadURL(context.Background(), "abcdefgh", "file0001")
+	kind, retryable, notBefore := cloud.Failure(err)
+	if kind != "throttled" || !retryable || notBefore <= time.Now().Unix() || attempts != 1 {
+		t.Fatalf("expected immediate throttled cooldown on DownloadURL: kind=%s retry=%v notBefore=%d attempts=%d err=%v", kind, retryable, notBefore, attempts, err)
+	}
+}
+
+func TestDownloadReportsVerifyProgressAndTransportPool(t *testing.T) {
+	c1, err := NewClient("http://127.0.0.1:7890")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := NewClient("http://127.0.0.1:7890")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.HTTP.Transport != c2.HTTP.Transport {
+		t.Fatal("expected MEGA clients with same proxy to share pooled transport")
+	}
+
+	plain, key := fixture()
+	block, _ := nodeCipher(key)
+	ciphertext := make([]byte, len(plain))
+	cipher.NewCTR(block, make([]byte, 16)).XORKeyStream(ciphertext, plain)
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{"g": server.URL + "/data", "s": len(plain)}})
+			return
+		}
+		var start, end int64
+		_, _ = fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/data/"), "%d-%d", &start, &end)
+		_, _ = w.Write(ciphertext[start : end+1])
+	}))
+	defer server.Close()
+
+	c, _ := NewClient("")
+	c.HTTP, c.Endpoint = server.Client(), server.URL
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	node := Node{ID: "file0001", Size: int64(len(plain)), Key: base64.RawURLEncoding.EncodeToString(key)}
+	var vCalls int
+	var lastDone, lastTotal int64
+	err = c.Download(context.Background(), "abcdefgh", node, root, "vp.part", nil, cloud.DownloadOptions{
+		VerifyProgress: func(done, total int64) {
+			vCalls++
+			lastDone, lastTotal = done, total
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vCalls < 2 || lastDone != int64(len(plain)) || lastTotal != int64(len(plain)) {
+		t.Fatalf("unexpected verify progress callbacks: calls=%d done=%d total=%d", vCalls, lastDone, lastTotal)
+	}
+}

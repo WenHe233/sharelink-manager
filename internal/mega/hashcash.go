@@ -6,10 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"github.com/WenHe233/sharelink-manager/internal/cloud"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var hashcashTimeout = 45 * time.Second
 
 // MEGA's version-one proof-of-work challenge, as documented by its clients.
 func solveHashcash(ctx context.Context, challenge string) (string, error) {
@@ -30,13 +33,13 @@ func solveHashcash(ctx context.Context, challenge string) (string, error) {
 	for i := 4; i < len(buf); i += 48 {
 		copy(buf[i:], token)
 	}
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(hashcashTimeout)
 	for nonce := uint32(0); ; nonce++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		if time.Now().After(deadline) {
-			return "", errors.New("MEGA 网络验证超时，请稍后重试或更换网络")
+			return "", &cloud.TransferError{Kind: "timeout", Message: "MEGA 网络验证超时，请稍后重试或更换网络"}
 		}
 		binary.LittleEndian.PutUint32(buf[:4], nonce)
 		sum := sha256.Sum256(buf)

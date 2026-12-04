@@ -85,6 +85,12 @@ func streamAt(key []byte, offset int64) (cipher.Stream, error) {
 // Verify reads plaintext and checks MEGA's chunk MAC and condensed file MAC.
 // Re-reading a partial download also authenticates bytes saved by a previous run.
 func Verify(ctx context.Context, reader io.Reader, key []byte, size int64) error {
+	return VerifyWithProgress(ctx, reader, key, size, nil)
+}
+
+// VerifyWithProgress checks MEGA's chunk MAC and condensed file MAC while
+// reporting verification progress bytes to onProgress.
+func VerifyWithProgress(ctx context.Context, reader io.Reader, key []byte, size int64, onProgress func(done, total int64)) error {
 	if len(key) != 32 || size < 0 {
 		return errors.New("无效的文件密钥或大小")
 	}
@@ -92,10 +98,15 @@ func Verify(ctx context.Context, reader io.Reader, key []byte, size int64) error
 	if err != nil {
 		return err
 	}
+	if onProgress != nil {
+		onProgress(0, size)
+	}
 	var aggregate [16]byte
 	chunkSize := int64(128 * 1024)
 	buf := make([]byte, 1024*1024)
 	left := size
+	var verified, lastReported int64
+	const reportStep = 4 * 1024 * 1024
 	for left > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -118,6 +129,11 @@ func Verify(ctx context.Context, reader io.Reader, key []byte, size int64) error
 		}
 		block.Encrypt(aggregate[:], aggregate[:])
 		left -= n
+		verified += n
+		if onProgress != nil && (verified-lastReported >= reportStep || left == 0) {
+			onProgress(verified, size)
+			lastReported = verified
+		}
 		chunkSize = min(chunkSize+128*1024, 1024*1024)
 	}
 	// MEGA represents an empty file using an all-zero file MAC.

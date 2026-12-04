@@ -30,16 +30,15 @@ type Client struct {
 }
 
 func NewClient(proxy string) (*Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 45 * time.Second
-	if proxy != "" {
-		u, err := url.Parse(proxy)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
-			return nil, errors.New("代理地址必须以 http://、https:// 或 socks5:// 开头")
-		}
-		transport.Proxy = http.ProxyURL(u)
+	return NewClientWithPool(proxy, cloud.DefaultHTTPPool)
+}
+
+func NewClientWithPool(proxy string, pool *cloud.HTTPClientPool) (*Client, error) {
+	h, err := pool.Client(proxy, 2*time.Minute)
+	if err != nil {
+		return nil, err
 	}
-	c := &Client{HTTP: &http.Client{Transport: transport, Timeout: 2 * time.Minute}, Endpoint: "https://g.api.mega.co.nz/cs"}
+	c := &Client{HTTP: h, Endpoint: "https://g.api.mega.co.nz/cs"}
 	c.requestID.Store(uint64(time.Now().UnixMilli()))
 	return c, nil
 }
@@ -74,24 +73,29 @@ func (e APIError) Error() string {
 func (c *Client) request(ctx context.Context, folder string, command any, result any) error {
 	body, err := json.Marshal([]any{command})
 	if err != nil {
-		return err
+		return errors.New("无法构造 MEGA 请求数据")
 	}
 	q := url.Values{"id": {strconv.FormatUint(c.requestID.Add(1), 10)}, "n": {folder}}
 	hashcash := ""
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt > 0 {
+	hashcashSolved := 0
+	skipBackoff := false
+	for attempt := 0; attempt < 4; {
+		if attempt > 0 && !skipBackoff {
+			timer := time.NewTimer(time.Duration(1<<attempt) * time.Second)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return ctx.Err()
-			case <-time.After(time.Duration(1<<attempt) * time.Second):
+			case <-timer.C:
 			}
 		}
+		skipBackoff = false
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint+"?"+q.Encode(), bytes.NewReader(body))
 		if err != nil {
-			return err
+			return errors.New("MEGA 接口地址无效")
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "sharelink-manager/1.0")
+		req.Header.Set("User-Agent", "sharelink-manager/1.2")
 		if hashcash != "" {
 			req.Header.Set("X-Hashcash", hashcash)
 		}
@@ -104,10 +108,15 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 		}
 		if challenge := resp.Header.Get("X-Hashcash"); challenge != "" {
 			resp.Body.Close()
+			if hashcashSolved >= 2 {
+				return &cloud.TransferError{Kind: "throttled", Message: "MEGA 连续要求网络验证，请稍后重试或更换网络"}
+			}
 			hashcash, err = solveHashcash(ctx, challenge)
 			if err != nil {
 				return err
 			}
+			hashcashSolved++
+			skipBackoff = true
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024*1024+1))
@@ -116,13 +125,21 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 			return cloud.NetworkError(ctx, readErr, "读取 MEGA 响应失败，请重试")
 		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			if cloud.RetryAfter(resp.Header.Get("Retry-After"), time.Now()) > time.Now().Unix() {
-				return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+			retryAfter := resp.Header.Get("Retry-After")
+			waited, notBefore, waitErr := cloud.WaitRetryAfter(ctx, retryAfter, time.Now())
+			if waitErr != nil {
+				return waitErr
 			}
-			if attempt < 3 {
+			if waited && attempt < 3 {
+				attempt++
+				skipBackoff = true
 				continue
 			}
-			return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+			if notBefore > 0 || attempt >= 3 {
+				return cloud.HTTPError(resp.StatusCode, retryAfter, fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+			}
+			attempt++
+			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 请求失败（HTTP %d）", resp.StatusCode))
@@ -140,6 +157,7 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 		var code int
 		if json.Unmarshal(data, &code) == nil && code < 0 {
 			if (code == -3 || code == -4 || code == -18) && attempt < 3 {
+				attempt++
 				continue
 			}
 			return APIError(code)
@@ -153,6 +171,7 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 }
 
 func (c *Client) Scan(ctx context.Context, link Link) (Folder, error) {
+	ctx = cloud.EnsureInlineRetryBudget(ctx, cloud.DefaultScanInlineRetryBudget)
 	var response struct {
 		Nodes []struct {
 			H  string `json:"h"`
@@ -195,7 +214,20 @@ func (c *Client) Scan(ctx context.Context, link Link) (Folder, error) {
 		if _, exists := nodes[raw.H]; exists {
 			return Folder{}, errors.New("MEGA 返回了重复节点")
 		}
-		nodes[raw.H] = Node{ID: raw.H, Parent: raw.P, Name: name, Directory: raw.T == 1, Size: raw.S, Modified: raw.TS, Key: base64.RawURLEncoding.EncodeToString(key)}
+		nodeURL := ""
+		if link.URL != "" {
+			nodeURL = NodeURL(link.URL, raw.H, raw.T == 1)
+		}
+		nodes[raw.H] = Node{
+			ID:        raw.H,
+			Parent:    raw.P,
+			Name:      name,
+			Directory: raw.T == 1,
+			Size:      raw.S,
+			Modified:  raw.TS,
+			URL:       nodeURL,
+			Key:       base64.RawURLEncoding.EncodeToString(key),
+		}
 	}
 	var root Node
 	for _, node := range nodes {

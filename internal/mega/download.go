@@ -15,6 +15,11 @@ import (
 	"time"
 )
 
+const (
+	downloadChunkSize int64 = 16 * 1024 * 1024
+	syncInterval      int64 = 64 * 1024 * 1024
+)
+
 type Progress func(done int64, verifying bool)
 
 type QuotaError struct {
@@ -33,6 +38,14 @@ func (e *QuotaError) Error() string {
 	return "MEGA 传输配额不足，请稍后继续下载"
 }
 
+func localFileError(action string, err error) error {
+	return &cloud.TransferError{
+		Kind:    "local",
+		Message: fmt.Sprintf("%s失败，请检查下载目录权限与磁盘空间：%v", action, err),
+		Cause:   err,
+	}
+}
+
 // Download writes only into an opened directory root. Existing partial plaintext
 // is resumed on an AES block boundary and the entire file is verified before use.
 func (c *Client) Download(ctx context.Context, folderID string, node Node, root *os.Root, partial string, progress Progress, options ...cloud.DownloadOptions) error {
@@ -40,18 +53,19 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		progress = func(int64, bool) {}
 	}
 	limiter := cloud.DownloadLimiter(options)
+	verifyProgress := cloud.DownloadVerifyProgress(options)
 	key, err := base64.RawURLEncoding.DecodeString(node.Key)
 	if err != nil || len(key) != 32 {
 		return errors.New("文件解密密钥无效，请重新扫描来源")
 	}
 	f, err := root.OpenFile(partial, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return fmt.Errorf("无法写入下载目录：%w", err)
+		return localFileError("打开下载临时文件", err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return err
+		return localFileError("读取下载临时文件信息", err)
 	}
 	if !stat.Mode().IsRegular() {
 		return errors.New("下载临时路径不是普通文件")
@@ -63,11 +77,11 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 	if offset < node.Size {
 		offset -= offset % 16
 		if err := f.Truncate(offset); err != nil {
-			return err
+			return localFileError("调整下载临时文件断点位置", err)
 		}
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return err
+		return localFileError("定位下载临时文件写入位置", err)
 	}
 	progress(offset, false)
 	var downloadURL string
@@ -81,9 +95,20 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 			return &cloud.TransferError{Kind: "changed", Message: "远端文件大小已变化，请重新扫描并加入下载"}
 		}
 	}
+	lastSynced := offset
+	flushIfDirty := func() error {
+		if offset > lastSynced {
+			if err := f.Sync(); err != nil {
+				return localFileError("落盘保存下载进度", err)
+			}
+			lastSynced = offset
+		}
+		return nil
+	}
 	failures := 0
 	for offset < node.Size {
 		if err := ctx.Err(); err != nil {
+			_ = flushIfDirty()
 			return err
 		}
 		// A failed streamed response can leave a partial AES block. Re-read that
@@ -91,11 +116,14 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		aligned := offset - offset%16
 		if aligned != offset {
 			if err = f.Truncate(aligned); err != nil {
-				return err
+				return localFileError("回退下载临时文件加密块边界", err)
 			}
 			offset = aligned
+			if lastSynced > offset {
+				lastSynced = offset
+			}
 			if _, err = f.Seek(offset, io.SeekStart); err != nil {
-				return err
+				return localFileError("定位下载临时文件写入位置", err)
 			}
 			progress(offset, false)
 		}
@@ -103,20 +131,24 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		if streamErr != nil {
 			return streamErr
 		}
-		end := min(offset+4*1024*1024, node.Size) - 1
+		end := min(offset+downloadChunkSize, node.Size) - 1
 		err = c.receiveRange(ctx, downloadURL, offset, end, &cipher.StreamWriter{S: stream, W: f}, limiter, func(n int64) { offset += n; progress(offset, false) })
-		if syncErr := f.Sync(); syncErr != nil {
-			return syncErr
-		}
 		if err == nil {
+			if offset-lastSynced >= syncInterval {
+				if syncErr := flushIfDirty(); syncErr != nil {
+					return syncErr
+				}
+			}
 			failures = 0
 			continue
 		}
-		kind, retryable, notBefore := cloud.Failure(err)
 		if ctx.Err() != nil {
+			_ = flushIfDirty()
 			return ctx.Err()
 		}
+		kind, retryable, notBefore := cloud.Failure(err)
 		if !retryable || kind == "quota" || notBefore > time.Now().Unix() || failures >= 2 || offset == node.Size {
+			_ = flushIfDirty()
 			return err
 		}
 		failures++
@@ -124,29 +156,35 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			_ = flushIfDirty()
 			return ctx.Err()
 		case <-timer.C:
 		}
 		var size int64
 		downloadURL, size, err = c.DownloadURL(ctx, folderID, node.ID)
 		if err != nil {
+			_ = flushIfDirty()
 			return err
 		}
 		if size != node.Size {
+			_ = flushIfDirty()
 			return &cloud.TransferError{Kind: "changed", Message: "远端文件已变化，请重新扫描"}
 		}
 	}
 	progress(offset, true)
 	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		return err
+		return localFileError("读取下载临时文件进行校验", err)
 	}
-	if err = Verify(ctx, f, key, node.Size); err != nil {
+	if err = VerifyWithProgress(ctx, f, key, node.Size, verifyProgress); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return &cloud.TransferError{Kind: "integrity", Message: err.Error(), Cause: err}
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return localFileError("写入最终校验文件到磁盘", err)
+	}
+	return nil
 }
 
 func (c *Client) receiveRange(ctx context.Context, downloadURL string, start, end int64, destination io.Writer, limiter *cloud.BandwidthLimiter, progress func(int64)) error {
