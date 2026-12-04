@@ -1,4 +1,4 @@
-sharelink-manager 1.1.1 - Third-party notices
+sharelink-manager 1.2.0 - Third-party notices
 
 sharelink-manager is an independent application and is not affiliated with MEGA.
 Protocol interoperability references: https://github.com/meganz/sdk and https://github.com/qgustavor/mega.
