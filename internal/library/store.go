@@ -588,10 +588,12 @@ func (s *Store) ApplySubtreeScan(source Source, rootNodeID string, sub cloud.Sca
 	rows, err := tx.Query(`WITH RECURSIVE branch(node_id) AS (
  SELECT ?
  UNION
- SELECT n.node_id FROM entries n JOIN branch b ON n.parent_id=b.node_id WHERE n.source_id=?
+ SELECT n.node_id FROM branch b CROSS JOIN entries n ON n.source_id=? AND n.parent_id=b.node_id WHERE n.directory=1
 )
-SELECT node_id,parent_id,name,path,size,key,modified,version,remote_data,hash,url
-FROM entries WHERE source_id=? AND node_id IN (SELECT node_id FROM branch) AND node_id<>?`,
+SELECT e.node_id,e.parent_id,e.name,e.path,e.size,e.key,e.modified,e.version,e.remote_data,e.hash,e.url
+FROM branch b
+CROSS JOIN entries e ON e.source_id=? AND e.parent_id=b.node_id
+WHERE e.node_id<>?`,
 		rootNodeID, source.ID, source.ID, rootNodeID,
 	)
 	if err != nil {
@@ -809,12 +811,18 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 		where = append(where, "e.parent_id=?")
 		args = append(args, o.ParentID)
 	}
+	useSubtree := false
 	if o.ScopeNodeID != "" {
 		if o.SourceID == "" {
 			return SearchResult{}, errors.New("目录搜索需要指定来源")
 		}
-		where = append(where, `e.node_id IN (WITH RECURSIVE branch(node_id) AS (SELECT ? UNION SELECT n.node_id FROM entries n JOIN branch b ON n.parent_id=b.node_id WHERE n.source_id=?) SELECT node_id FROM branch) AND e.node_id<>?`)
-		args = append(args, o.ScopeNodeID, o.SourceID, o.ScopeNodeID)
+		var rootID string
+		_ = s.readDB().QueryRow("SELECT root_id FROM sources WHERE id=?", o.SourceID).Scan(&rootID)
+		if rootID == "" || o.ScopeNodeID != rootID {
+			useSubtree = true
+		}
+		where = append(where, "e.node_id<>?")
+		args = append(args, o.ScopeNodeID)
 	}
 	if o.Category != "" {
 		where = append(where, "e.category=?")
@@ -888,8 +896,19 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 		}
 	}
 	clause := strings.Join(where, " AND ")
+	ctePrefix := ""
+	fromClause := "FROM entries e JOIN sources s ON s.id=e.source_id"
+	var cteArgs []any
+	if useSubtree {
+		ctePrefix = `WITH RECURSIVE branch(node_id) AS (SELECT ? UNION SELECT n.node_id FROM branch b CROSS JOIN entries n ON n.source_id=? AND n.parent_id=b.node_id WHERE n.directory=1) `
+		fromClause = "FROM branch b CROSS JOIN entries e ON e.source_id=? AND e.parent_id=b.node_id JOIN sources s ON s.id=e.source_id"
+		cteArgs = []any{o.ScopeNodeID, o.SourceID, o.SourceID}
+	}
+	countArgs := make([]any, 0, len(cteArgs)+len(args))
+	countArgs = append(countArgs, cteArgs...)
+	countArgs = append(countArgs, args...)
 	result := SearchResult{Entries: []Entry{}}
-	if err := s.readDB().QueryRow("SELECT count(*) FROM entries e JOIN sources s ON s.id=e.source_id WHERE "+clause, args...).Scan(&result.Total); err != nil {
+	if err := s.readDB().QueryRow(ctePrefix+"SELECT count(*) "+fromClause+" WHERE "+clause, countArgs...).Scan(&result.Total); err != nil {
 		return result, err
 	}
 	order := "e.directory DESC,e.name COLLATE NOCASE,e.id"
@@ -913,8 +932,10 @@ func (s *Store) Search(o SearchOptions) (SearchResult, error) {
 	if o.Offset < 0 {
 		o.Offset = 0
 	}
-	args = append(args, o.Limit, o.Offset)
-	rows, err := s.readDB().Query("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE "+clause+" ORDER BY "+order+" LIMIT ? OFFSET ?", args...)
+	rowArgs := make([]any, 0, len(countArgs)+2)
+	rowArgs = append(rowArgs, countArgs...)
+	rowArgs = append(rowArgs, o.Limit, o.Offset)
+	rows, err := s.readDB().Query(ctePrefix+"SELECT "+entryColumns+" "+fromClause+" WHERE "+clause+" ORDER BY "+order+" LIMIT ? OFFSET ?", rowArgs...)
 	if err != nil {
 		return result, err
 	}
@@ -1165,7 +1186,34 @@ func (s *Store) ListActivities(filter ActivityFilter) (ActivityPage, error) {
 }
 
 func (s *Store) Descendants(entry Entry) ([]Entry, error) {
-	rows, err := s.readDB().Query(`WITH RECURSIVE tree(node_id) AS (SELECT ? UNION SELECT e.node_id FROM entries e JOIN tree t ON e.parent_id=t.node_id WHERE e.source_id=?) SELECT `+entryColumns+` FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.source_id=? AND e.directory=0 AND e.node_id IN (SELECT node_id FROM tree) ORDER BY e.path`, entry.NodeID, entry.SourceID, entry.SourceID)
+	var rows *sql.Rows
+	var err error
+	if !entry.Directory {
+		rows, err = s.readDB().Query("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.source_id=? AND e.node_id=? AND e.directory=0 ORDER BY e.path", entry.SourceID, entry.NodeID)
+	} else {
+		skipSubtree := entry.NodeID == ""
+		if !skipSubtree {
+			var rootID string
+			if scanErr := s.readDB().QueryRow("SELECT root_id FROM sources WHERE id=?", entry.SourceID).Scan(&rootID); scanErr == nil && rootID != "" && entry.NodeID == rootID {
+				skipSubtree = true
+			}
+		}
+		if skipSubtree {
+			rows, err = s.readDB().Query("SELECT "+entryColumns+" FROM entries e JOIN sources s ON s.id=e.source_id WHERE e.source_id=? AND e.directory=0 ORDER BY e.path", entry.SourceID)
+		} else {
+			rows, err = s.readDB().Query(`WITH RECURSIVE branch(node_id) AS (
+ SELECT ?
+ UNION
+ SELECT n.node_id FROM branch b CROSS JOIN entries n ON n.source_id=? AND n.parent_id=b.node_id WHERE n.directory=1
+)
+SELECT `+entryColumns+`
+FROM branch b
+CROSS JOIN entries e ON e.source_id=? AND e.parent_id=b.node_id
+JOIN sources s ON s.id=e.source_id
+WHERE e.directory=0
+ORDER BY e.path`, entry.NodeID, entry.SourceID, entry.SourceID)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

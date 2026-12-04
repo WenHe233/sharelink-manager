@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,6 +256,157 @@ func TestSearchSortSizeOrdersFoldersByDescendantSize(t *testing.T) {
 	for i, want := range wantAsc {
 		if resAsc.Entries[i].NodeID != want {
 			t.Fatalf("sort=size_asc pos %d: got %s, want %s", i, resAsc.Entries[i].NodeID, want)
+		}
+	}
+}
+
+func TestSubtreeSearchAndPreviewWatchAccuracyAndSpeed(t *testing.T) {
+	s := testStore(t)
+	source := addSource(t, s, "bigtree1")
+
+	// Build a 2,863-entry tree (460 folders + 2,403 files across 3 top-level branches).
+	nodes := make([]mega.Node, 0, 2863)
+	dir1Dirs := 0
+	dir1Files := 0
+	dir1EpubFiles := 0
+	var dir1EpubBytes int64
+	totalEpubFiles := 0
+	var totalEpubBytes int64
+
+	for f := 0; f < 460; f++ {
+		id := fmt.Sprintf("dir_%03d", f)
+		parent := "root0000"
+		path := id
+		if f >= 3 {
+			branch := f % 3
+			parent = fmt.Sprintf("dir_%03d", branch)
+			path = parent + "/" + id
+			if branch == 1 {
+				dir1Dirs++
+			}
+		}
+		nodes = append(nodes, mega.Node{ID: id, Parent: parent, Name: id, Path: path, Directory: true})
+	}
+	for i := 0; i < 2403; i++ {
+		folderIdx := i % 460
+		parent := fmt.Sprintf("dir_%03d", folderIdx)
+		inDir1 := folderIdx == 1 || (folderIdx >= 3 && folderIdx%3 == 1)
+		isEpub := i%2 == 0
+		ext := ".txt"
+		if isEpub {
+			ext = ".epub"
+		}
+		name := fmt.Sprintf("book_%04d%s", i, ext)
+		size := int64(1000 + i)
+		path := parent + "/" + name
+		if folderIdx >= 3 {
+			path = fmt.Sprintf("dir_%03d/%s/%s", folderIdx%3, parent, name)
+		}
+		nodes = append(nodes, mega.Node{ID: fmt.Sprintf("file_%04d", i), Parent: parent, Name: name, Path: path, Size: size, Key: "k"})
+		if isEpub {
+			totalEpubFiles++
+			totalEpubBytes += size
+		}
+		if inDir1 {
+			dir1Files++
+			if isEpub {
+				dir1EpubFiles++
+				dir1EpubBytes += size
+			}
+		}
+	}
+	if _, _, _, err := s.ApplyScan(source, mega.Folder{ID: "root0000", Name: "大库", Nodes: nodes}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Root-node ScopeNodeID matches all entries cleanly and skips recursive CTE.
+	t0 := time.Now()
+	rootScoped, err := s.Search(SearchOptions{SourceID: source.ID, ScopeNodeID: "root0000", Ext: ".epub", Limit: 50})
+	rootElapsed := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootUnscoped, err := s.Search(SearchOptions{SourceID: source.ID, Ext: ".epub", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootScoped.Total != int64(totalEpubFiles) || rootUnscoped.Total != int64(totalEpubFiles) {
+		t.Fatalf("root search mismatch: scoped=%d unscoped=%d want=%d", rootScoped.Total, rootUnscoped.Total, totalEpubFiles)
+	}
+
+	// 2. Subfolder ScopeNodeID returns exact matching descendants (files + nested folders) quickly.
+	t1 := time.Now()
+	subAll, err := s.Search(SearchOptions{SourceID: source.ID, ScopeNodeID: "dir_001", Limit: 50})
+	subAllElapsed := time.Since(t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subAll.Total != int64(dir1Dirs+dir1Files) {
+		t.Fatalf("subfolder total=%d want=%d (dirs=%d files=%d)", subAll.Total, dir1Dirs+dir1Files, dir1Dirs, dir1Files)
+	}
+	for _, e := range subAll.Entries {
+		if e.NodeID == "dir_001" {
+			t.Fatal("ScopeNodeID itself must not appear in results")
+		}
+		if !strings.HasPrefix(e.Path, "dir_001/") {
+			t.Fatalf("entry outside dir_001 leaked into results: %+v", e)
+		}
+	}
+
+	t2 := time.Now()
+	subEpub, err := s.Search(SearchOptions{SourceID: source.ID, ScopeNodeID: "dir_001", Ext: ".epub", Limit: 50})
+	subEpubElapsed := time.Since(t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subEpub.Total != int64(dir1EpubFiles) {
+		t.Fatalf("subfolder epub total=%d want=%d", subEpub.Total, dir1EpubFiles)
+	}
+
+	// 3. PreviewWatch at root (empty & root0000) and at subfolder dir_001.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := &Service{store: s, ctx: ctx, cancel: cancel, running: map[string]*transfer{}, scans: map[string]*scanRun{}, wakeup: make(chan struct{}, 1)}
+
+	t3 := time.Now()
+	rootPreview, err := svc.PreviewWatch(Watch{SourceID: source.ID, NodeID: "root0000", Pattern: ".epub", MatchTarget: "name"})
+	rootPreviewElapsed := time.Since(t3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootPreview.Total != 2403 || rootPreview.MatchedCount != totalEpubFiles || rootPreview.MatchedBytes != totalEpubBytes {
+		t.Fatalf("root preview mismatch: %+v want total=2403 matched=%d bytes=%d", rootPreview, totalEpubFiles, totalEpubBytes)
+	}
+
+	emptyNodePreview, err := svc.PreviewWatch(Watch{SourceID: source.ID, NodeID: "", Pattern: ".epub", MatchTarget: "name"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyNodePreview.Total != 2403 || emptyNodePreview.MatchedCount != totalEpubFiles || emptyNodePreview.MatchedBytes != totalEpubBytes {
+		t.Fatalf("empty node preview mismatch: %+v", emptyNodePreview)
+	}
+
+	t4 := time.Now()
+	subPreview, err := svc.PreviewWatch(Watch{SourceID: source.ID, NodeID: "dir_001", Pattern: ".epub", MatchTarget: "name"})
+	subPreviewElapsed := time.Since(t4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subPreview.Total != dir1Files || subPreview.MatchedCount != dir1EpubFiles || subPreview.MatchedBytes != dir1EpubBytes {
+		t.Fatalf("subfolder preview mismatch: %+v want total=%d matched=%d bytes=%d", subPreview, dir1Files, dir1EpubFiles, dir1EpubBytes)
+	}
+
+	t.Logf("2863-entry timings: rootSearch=%v subAll=%v subEpub=%v rootPreview=%v subPreview=%v",
+		rootElapsed, subAllElapsed, subEpubElapsed, rootPreviewElapsed, subPreviewElapsed)
+	for name, d := range map[string]time.Duration{
+		"rootSearch":  rootElapsed,
+		"subAll":      subAllElapsed,
+		"subEpub":     subEpubElapsed,
+		"rootPreview": rootPreviewElapsed,
+		"subPreview":  subPreviewElapsed,
+	} {
+		if d > 250*time.Millisecond {
+			t.Fatalf("%s took %v (>250ms regression threshold)", name, d)
 		}
 	}
 }
