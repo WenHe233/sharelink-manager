@@ -116,6 +116,10 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(404)
 					return
 				}
+				if f.mode == "child_forbidden" {
+					w.WriteHeader(403)
+					return
+				}
 				rows = append(rows, f.row("nested-file", "嵌套文件.epub", false))
 			} else if f.mode != "empty" {
 				rows = append(rows, f.row("folder-one", "子目录 # % 中文", true), f.row("file-one", "第一页.epub", false))
@@ -203,7 +207,7 @@ func TestOneDriveLinkValidation(t *testing.T) {
 }
 
 func TestOneDriveDirectoryPagesAndFailures(t *testing.T) {
-	for _, mode := range []string{"normal", "empty", "refresh", "malformed", "missing_rows", "graphql_error", "loop", "child_failure", "throttle"} {
+	for _, mode := range []string{"normal", "empty", "refresh", "malformed", "missing_rows", "graphql_error", "loop", "child_failure", "child_forbidden", "throttle"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, mode, "")
 			result, err := f.client("").Scan(context.Background())
@@ -213,12 +217,28 @@ func TestOneDriveDirectoryPagesAndFailures(t *testing.T) {
 					t.Fatalf("nodes=%d err=%v", len(result.Nodes), err)
 				}
 				for _, n := range result.Nodes {
-					if n.ID == "nested-file" && (n.Parent != "folder-one" || n.Path != "子目录 # % 中文/嵌套文件.epub") {
-						t.Fatal(n)
+					if n.ID == "nested-file" {
+						if n.Parent != "folder-one" || n.Path != "子目录 # % 中文/嵌套文件.epub" {
+							t.Fatal(n)
+						}
+						if !strings.Contains(n.URL, "onedrive.aspx") || !strings.Contains(n.URL, "parent=") {
+							t.Fatalf("expected direct file SharePoint URL, got %s", n.URL)
+						}
+					}
+					if n.ID == "folder-one" && (!strings.Contains(n.URL, "onedrive.aspx") || strings.Contains(n.URL, "parent=")) {
+						t.Fatalf("expected direct folder SharePoint URL, got %s", n.URL)
 					}
 				}
 				if mode == "refresh" && f.shares.Load() < 2 {
 					t.Fatal("session did not refresh")
+				}
+			case "child_failure", "child_forbidden":
+				// Subdirectory-level 404/403 degrades partially instead of aborting the whole scan.
+				if err != nil || len(result.Nodes) != 3 || result.Unreadable != 1 || len(result.Issues) != 1 {
+					t.Fatalf("expected partial degradation for %s: nodes=%d unreadable=%d issues=%+v err=%v", mode, len(result.Nodes), result.Unreadable, result.Issues, err)
+				}
+				if result.Issues[0].Kind != "read" || result.Issues[0].NodeID != "folder-one" {
+					t.Fatalf("unexpected issue: %+v", result.Issues[0])
 				}
 			case "empty":
 				if err != nil || len(result.Nodes) != 0 {
@@ -406,5 +426,149 @@ func TestServerErrorsPreserveCooldownIncludingHTMLResponses(t *testing.T) {
 				t.Fatal("server response lost classification or cooldown", kind, retry, notBefore, err)
 			}
 		})
+	}
+}
+
+func TestOneDriveSharePointCNTeamSitesAndCanonicalKey(t *testing.T) {
+	// REDLINE: Existing link keeps exact ID hash formula and preserves ?e= in URL.
+	legacyRaw := "https://example-my.sharepoint.com/:f:/g/personal/a/share?e=xyz&ga=1&csf=1&web=1&CT=123&OR=Teams&referrer=Office&referrerScenario=Share"
+	legacyLink, err := ParseLink(legacyRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacyLink.URL, "e=xyz") {
+		t.Fatalf("must preserve ?e= in stored URL: %s", legacyLink.URL)
+	}
+	// CanonicalKey strips ONLY pure display/tracking params, preserving ?e=.
+	cleanRaw := "https://example-my.sharepoint.com/:f:/g/personal/a/share?e=xyz"
+	if CanonicalKey(legacyRaw) != CanonicalKey(cleanRaw) {
+		t.Fatalf("canonical keys did not match: %q vs %q", CanonicalKey(legacyRaw), CanonicalKey(cleanRaw))
+	}
+	if !strings.Contains(CanonicalKey(legacyRaw), "e=xyz") {
+		t.Fatalf("CanonicalKey stripped ?e=: %s", CanonicalKey(legacyRaw))
+	}
+
+	// Verify sharepoint.cn and team/personal site paths are accepted.
+	for _, good := range []string{
+		"https://contoso-my.sharepoint.cn/:f:/g/personal/alice/AbCdEf?e=123",
+		"https://contoso.sharepoint.com/sites/research/:f:/s/research/EgAbCd?e=456",
+		"https://contoso.sharepoint.cn/personal/bob_cn/:f:/g/personal/bob_cn/XyZ?e=789",
+		"https://contoso.sharepoint.com/teams/design/:f:/r/teams/design/Shared?e=111",
+	} {
+		parsed, err := ParseLink(good)
+		if err != nil || parsed.Provider != cloud.OneDrive || !strings.HasPrefix(parsed.ID, "od_") {
+			t.Fatalf("failed to accept valid link %s: %+v %v", good, parsed, err)
+		}
+		if !ValidateExternalURL(parsed.URL) {
+			t.Fatalf("ValidateExternalURL rejected %s", parsed.URL)
+		}
+	}
+
+	for _, bad := range []string{
+		"https://contoso.sharepoint.cn/sites/../:f:/g/a",
+		"https://contoso.sharepoint.com/sites/team/:u:/s/team/file",
+		"https://.sharepoint.cn/:f:/g/a",
+	} {
+		if _, err := ParseLink(bad); err == nil {
+			t.Fatalf("accepted invalid link %s", bad)
+		}
+	}
+}
+
+func TestOneDriveSubtreeScanAndQuickXorHashAndVerifyProgress(t *testing.T) {
+	f := newFixture(t, "normal", "")
+	c := f.client("")
+
+	sub, err := c.ScanSubtree(context.Background(), "folder-one", "子目录 # % 中文")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.ID != "folder-one" || sub.Name != "子目录 # % 中文" || len(sub.Nodes) != 1 {
+		t.Fatalf("unexpected subtree scan result: %+v", sub)
+	}
+	if sub.Nodes[0].ID != "nested-file" || sub.Nodes[0].Parent != "folder-one" || sub.Nodes[0].Path != "子目录 # % 中文/嵌套文件.epub" {
+		t.Fatalf("unexpected subtree node: %+v", sub.Nodes[0])
+	}
+
+	// VerifyProgress callback during QuickXorHash verification.
+	remote, _ := json.Marshal(remoteData{MetadataURL: f.server.URL + "/meta/file-one"})
+	n := cloud.Node{ID: "file-one", Size: int64(len(f.data)), Version: "ctag:version-1", RemoteData: string(remote)}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var calls int
+	var lastDone, lastTotal int64
+	_, err = c.Download(context.Background(), n, root, "vp.part", nil, cloud.DownloadOptions{
+		VerifyProgress: func(done, total int64) {
+			calls++
+			lastDone, lastTotal = done, total
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls < 2 || lastDone != int64(len(f.data)) || lastTotal != int64(len(f.data)) {
+		t.Fatalf("unexpected verify progress: calls=%d done=%d total=%d", calls, lastDone, lastTotal)
+	}
+}
+
+func TestOneDriveScanWaitsShortRetryAfterInline(t *testing.T) {
+	var throttledOnce atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/:f:/g/share":
+			http.SetCookie(w, &http.Cookie{Name: "FedAuth", Value: "ok", Path: "/", Secure: true})
+			http.Redirect(w, r, "/personal/site/_layouts/15/onedrive.aspx?id="+url.QueryEscape("/personal/site/Documents/资料"), 302)
+		case strings.HasSuffix(r.URL.Path, "onedrive.aspx"):
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<script>var _spPageContextInfo={"listUrl":"/personal/site/Documents"};</script>`)
+		case strings.HasSuffix(r.URL.Path, "/graphql"):
+			if throttledOnce.CompareAndSwap(false, true) {
+				target := time.Now().UTC().Truncate(time.Second).Add(1 * time.Second)
+				if !target.After(time.Now()) {
+					target = target.Add(time.Second)
+				}
+				w.Header().Set("Retry-After", target.Format(http.TimeFormat))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			hash := quickxorhash.Sum([]byte("hello"))
+			qx := base64.StdEncoding.EncodeToString(hash[:])
+			row := map[string]any{
+				"UniqueId":        "{file-qx}",
+				"FileLeafRef":     "a.txt",
+				"FSObjType":       "0",
+				"File_x0020_Size": "5",
+				"Modified.":       "2026-01-01T00:00:00Z",
+				".ctag":           "v1",
+				".spItemUrl":      srv.URL + "/meta/file-qx",
+				"QuickXorHash":    qx,
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"legacy": map[string]any{
+						"renderListDataAsStream": map[string]any{
+							"ListData":     map[string]any{"Row": []any{row}, "NextHref": ""},
+							"ViewMetadata": map[string]string{"ListViewXml": "<View/>"},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client(), Link: cloud.Link{ID: "test", URL: srv.URL + "/:f:/g/share", Provider: cloud.OneDrive}}
+	folder, err := c.Scan(context.Background())
+	if err != nil || len(folder.Nodes) != 1 {
+		t.Fatalf("expected Scan to wait out short Retry-After inline: nodes=%d err=%v", len(folder.Nodes), err)
+	}
+	expectedHash := quickxorhash.Sum([]byte("hello"))
+	if folder.Nodes[0].Hash != base64.StdEncoding.EncodeToString(expectedHash[:]) {
+		t.Fatalf("expected QuickXorHash on Node.Hash, got %q", folder.Nodes[0].Hash)
 	}
 }

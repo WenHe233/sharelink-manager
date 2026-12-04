@@ -55,12 +55,17 @@ type Client struct {
 }
 
 func NewClient(link cloud.Link, password, proxy string) (*Client, error) {
-	h, err := cloud.NewHTTP(proxy)
+	return NewClientWithPool(link, password, proxy, cloud.DefaultHTTPPool)
+}
+
+func NewClientWithPool(link cloud.Link, password, proxy string, pool *cloud.HTTPClientPool) (*Client, error) {
+	h, err := pool.Client(proxy, 2*time.Minute)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{HTTP: h, Link: link, password: password}, nil
 }
+
 func sameOrigin(a, b string) bool {
 	x, ex := url.Parse(a)
 	y, ey := url.Parse(b)
@@ -76,6 +81,7 @@ func sameOrigin(a, b string) bool {
 	}
 	return strings.EqualFold(x.Hostname(), y.Hostname()) && xp == yp
 }
+
 func safeRemote(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -85,6 +91,7 @@ func safeRemote(raw string) string {
 	u.Fragment = ""
 	return u.String()
 }
+
 func (c *Client) getSession(ctx context.Context) (*session, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -97,6 +104,7 @@ func (c *Client) getSession(ctx context.Context) (*session, error) {
 	}
 	return s, err
 }
+
 func (c *Client) expire(s *session) {
 	c.mu.Lock()
 	if c.current == s {
@@ -118,37 +126,58 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 		}
 		return nil
 	}
-	readPage := func(method, raw string, body io.Reader) (string, []byte, error) {
-		req, err := http.NewRequestWithContext(ctx, method, raw, body)
-		if err != nil {
-			return "", nil, errors.New("分享链接格式无效")
-		}
-		req.Header.Set("User-Agent", userAgent)
-		if method == http.MethodPost {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-		resp, err := h.Do(req)
-		if err != nil {
-			var ae *accessError
-			if errors.As(err, &ae) {
-				return "", nil, ae
+	readPage := func(method, raw string, payload string) (string, []byte, error) {
+		for attempt := 0; attempt < 3; attempt++ {
+			var body io.Reader
+			if method == http.MethodPost {
+				body = strings.NewReader(payload)
 			}
-			if ctx.Err() != nil {
-				return "", nil, ctx.Err()
+			req, err := http.NewRequestWithContext(ctx, method, raw, body)
+			if err != nil {
+				return "", nil, errors.New("分享链接格式无效")
 			}
-			return "", nil, cloud.NetworkError(ctx, err, "无法连接分享页面，请检查网络或代理")
+			req.Header.Set("User-Agent", userAgent)
+			if method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			}
+			resp, err := h.Do(req)
+			if err != nil {
+				var ae *accessError
+				if errors.As(err, &ae) {
+					return "", nil, ae
+				}
+				if ctx.Err() != nil {
+					return "", nil, ctx.Err()
+				}
+				return "", nil, cloud.NetworkError(ctx, err, "无法连接分享页面，请检查网络或代理")
+			}
+			if resp.StatusCode == 429 || resp.StatusCode == 503 {
+				retryAfter := resp.Header.Get("Retry-After")
+				resp.Body.Close()
+				waited, _, waitErr := cloud.WaitRetryAfter(ctx, retryAfter, time.Now())
+				if waitErr != nil {
+					return "", nil, waitErr
+				}
+				if waited && attempt < 2 {
+					continue
+				}
+				return "", nil, responseError(resp.StatusCode, retryAfter)
+			}
+			if resp.StatusCode != 200 {
+				retryAfter := resp.Header.Get("Retry-After")
+				resp.Body.Close()
+				return "", nil, responseError(resp.StatusCode, retryAfter)
+			}
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			resp.Body.Close()
+			if err != nil {
+				return "", nil, cloud.NetworkError(ctx, err, "分享页面读取中断")
+			}
+			return resp.Request.URL.String(), data, nil
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return "", nil, responseError(resp.StatusCode, resp.Header.Get("Retry-After"))
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		if err != nil {
-			return "", nil, cloud.NetworkError(ctx, err, "分享页面读取中断")
-		}
-		return resp.Request.URL.String(), data, nil
+		return "", nil, errors.New("分享页面请求重试次数已用尽")
 	}
-	final, data, err := readPage(http.MethodGet, c.Link.URL, nil)
+	final, data, err := readPage(http.MethodGet, c.Link.URL, "")
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +192,7 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 			return nil, errors.New("分享密码表单无效")
 		}
 		values.Set("txtPassword", c.password)
-		final, data, err = readPage(http.MethodPost, target.String(), strings.NewReader(values.Encode()))
+		final, data, err = readPage(http.MethodPost, target.String(), values.Encode())
 		if err != nil {
 			return nil, err
 		}
@@ -193,9 +222,16 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 	if s.list == "" {
 		pos := strings.Index(root, "/Documents")
 		if pos < 0 {
+			pos = strings.Index(root, "/Shared Documents")
+			if pos >= 0 {
+				s.list = root[:pos] + "/Shared Documents"
+			}
+		} else {
+			s.list = root[:pos] + "/Documents"
+		}
+		if s.list == "" {
 			return nil, errors.New("无法识别分享的文档库位置")
 		}
-		s.list = root[:pos] + "/Documents"
 	}
 	if !strings.HasPrefix(root, strings.TrimRight(s.list, "/")+"/") && root != s.list {
 		return nil, errors.New("分享目录不在返回的文档库内")
@@ -270,7 +306,14 @@ func waitRetry(ctx context.Context, value string, attempt int) error {
 		return err
 	}
 	now := time.Now()
-	if deadline := cloud.RetryAfter(value, now); deadline > now.Unix() {
+	waited, deadline, err := cloud.WaitRetryAfter(ctx, value, now)
+	if err != nil {
+		return err
+	}
+	if waited {
+		return nil
+	}
+	if deadline > 0 {
 		return &cloud.TransferError{Kind: "throttled", Message: "OneDrive 要求等待后重试", NotBefore: deadline}
 	}
 	if value == "0" {
@@ -307,7 +350,7 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 			method = http.MethodPost
 			data, err = json.Marshal(body)
 			if err != nil {
-				return err
+				return errors.New("无法构造 OneDrive 请求数据")
 			}
 		}
 		req, err := http.NewRequestWithContext(ctx, method, raw, bytes.NewReader(data))
