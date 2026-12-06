@@ -476,3 +476,95 @@ func TestDownloadReportsVerifyProgressAndTransportPool(t *testing.T) {
 		t.Fatalf("unexpected verify progress callbacks: calls=%d done=%d total=%d", vCalls, lastDone, lastTotal)
 	}
 }
+
+func TestScanOmitsCacheFlagAndCatchesUpSC(t *testing.T) {
+	share := make([]byte, 16)
+	root := encryptedNode("rootnode", "external", "书库", true, share)
+	oldDir := encryptedNode("olddir01", "rootnode", "待删目录", true, share)
+	oldChild := encryptedNode("oldfile1", "olddir01", "将被级联删除.epub", false, share)
+	renameFile := encryptedNode("renfile1", "rootnode", "旧名称.epub", false, share)
+	renamedNode := encryptedNode("renfile1", "rootnode", "新名称.epub", false, share)
+	addedDir := encryptedNode("newdir01", "rootnode", "谁是我的命定百合！？", true, share)
+	addedFile := encryptedNode("newfile1", "newdir01", "谁是我的命定百合！？ 01.epub", false, share)
+
+	var gotCSPayload map[string]any
+	var scCalls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cs":
+			var reqs []map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil || len(reqs) != 1 {
+				t.Errorf("invalid /cs body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotCSPayload = reqs[0]
+			_ = json.NewEncoder(w).Encode([]any{map[string]any{
+				"gen": "p       ",
+				"sn":  "sn-page-1",
+				"f":   []map[string]any{root, oldDir, oldChild, renameFile},
+			}})
+		case "/sc":
+			sn := r.URL.Query().Get("sn")
+			scCalls = append(scCalls, sn)
+			if r.URL.Query().Get("n") != "abcdefgh" {
+				t.Errorf("missing folder handle on /sc: %s", r.URL.RawQuery)
+			}
+			switch sn {
+			case "sn-page-1":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sn": "sn-page-2",
+					"a": []map[string]any{
+						{"a": "t", "t": map[string]any{"f": []map[string]any{addedDir, addedFile}}},
+						{"a": "u", "n": "renfile1", "at": renamedNode["a"], "ts": 1796000000},
+						{"a": "d", "n": "olddir01"},
+					},
+				})
+			case "sn-page-2":
+				_ = json.NewEncoder(w).Encode(map[string]any{"w": "http://w.api.mega.co.nz/done"})
+			default:
+				t.Errorf("unexpected sn: %s", sn)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Endpoint = server.URL + "/cs"
+	link, _ := ParseLink("https://mega.nz/folder/abcdefgh#AAAAAAAAAAAAAAAAAAAAAA")
+	folder, err := c.Scan(context.Background(), link)
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if _, hasCA := gotCSPayload["ca"]; hasCA {
+		t.Fatalf("expected /cs scan request to omit ca flag, got: %#v", gotCSPayload)
+	}
+	if gotCSPayload["a"] != "f" || gotCSPayload["c"] != float64(1) || gotCSPayload["r"] != float64(1) {
+		t.Fatalf("unexpected /cs payload: %#v", gotCSPayload)
+	}
+	if len(scCalls) != 2 || scCalls[0] != "sn-page-1" || scCalls[1] != "sn-page-2" {
+		t.Fatalf("unexpected /sc sequence: %#v", scCalls)
+	}
+	paths := make([]string, 0, len(folder.Nodes))
+	var renamedTS int64
+	for _, n := range folder.Nodes {
+		paths = append(paths, n.Path)
+		if n.ID == "renfile1" {
+			renamedTS = n.Modified
+		}
+	}
+	want := []string{"新名称.epub", "谁是我的命定百合！？", "谁是我的命定百合！？/谁是我的命定百合！？ 01.epub"}
+	if strings.Join(paths, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected nodes after /sc catch-up:\ngot:  %#v\nwant: %#v", paths, want)
+	}
+	if renamedTS != 1796000000 {
+		t.Fatalf("expected updated ts=1796000000, got %d", renamedTS)
+	}
+}

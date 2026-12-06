@@ -170,27 +170,207 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 	return errors.New("MEGA 请求失败")
 }
 
+type rawNode struct {
+	H  string `json:"h"`
+	P  string `json:"p"`
+	T  int    `json:"t"`
+	S  int64  `json:"s"`
+	TS int64  `json:"ts"`
+	K  string `json:"k"`
+	A  string `json:"a"`
+}
+
+func (c *Client) scEndpoint(folder, sn string) (string, error) {
+	u, err := url.Parse(c.Endpoint)
+	if err != nil {
+		return "", errors.New("MEGA 接口地址无效")
+	}
+	if strings.HasSuffix(u.Path, "/cs") {
+		u.Path = strings.TrimSuffix(u.Path, "/cs") + "/sc"
+	} else {
+		u.Path = strings.TrimRight(u.Path, "/") + "/sc"
+	}
+	q := u.Query()
+	q.Set("sn", sn)
+	q.Set("n", folder)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (c *Client) catchUpDeltas(ctx context.Context, folder, sn string, rawByID map[string]rawNode) (int, error) {
+	const maxPages = 20
+	deleted := 0
+	for page := 0; page < maxPages && sn != ""; page++ {
+		scURL, err := c.scEndpoint(folder, sn)
+		if err != nil {
+			return deleted, err
+		}
+		var data []byte
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(time.Duration(1<<attempt) * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return deleted, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, scURL, nil)
+			if err != nil {
+				return deleted, errors.New("MEGA 接口地址无效")
+			}
+			req.Header.Set("User-Agent", "sharelink-manager/1.2")
+			resp, err := c.HTTP.Do(req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return deleted, ctx.Err()
+				}
+				return deleted, cloud.NetworkError(ctx, err, "无法同步 MEGA 最新目录变更，请稍后重试")
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024*1024+1))
+			resp.Body.Close()
+			if readErr != nil {
+				return deleted, cloud.NetworkError(ctx, readErr, "读取 MEGA 目录变更响应失败，请重试")
+			}
+			if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+				if attempt < 2 {
+					continue
+				}
+				return deleted, cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+			}
+			if resp.StatusCode != http.StatusOK {
+				return deleted, cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 目录变更同步失败（HTTP %d）", resp.StatusCode))
+			}
+			if len(body) > 64*1024*1024 {
+				return deleted, errors.New("目录变更响应超过 64 MiB，无法处理")
+			}
+			var code int
+			if json.Unmarshal(body, &code) == nil && code < 0 {
+				if (code == -3 || code == -4 || code == -18) && attempt < 2 {
+					continue
+				}
+				return deleted, APIError(code)
+			}
+			data = body
+			break
+		}
+		var packet struct {
+			Wait    string            `json:"w"`
+			SN      string            `json:"sn"`
+			Actions []json.RawMessage `json:"a"`
+		}
+		if err := json.Unmarshal(data, &packet); err != nil {
+			return deleted, errors.New("无法解析 MEGA 目录变更响应")
+		}
+		for _, item := range packet.Actions {
+			var head struct {
+				A string `json:"a"`
+			}
+			if json.Unmarshal(item, &head) != nil {
+				continue
+			}
+			switch head.A {
+			case "t":
+				var add struct {
+					T struct {
+						F []rawNode `json:"f"`
+					} `json:"t"`
+				}
+				if json.Unmarshal(item, &add) != nil {
+					continue
+				}
+				for _, rn := range add.T.F {
+					if rn.T != 0 && rn.T != 1 {
+						continue
+					}
+					if !handlePattern.MatchString(rn.H) || rn.S < 0 {
+						continue
+					}
+					rawByID[rn.H] = rn
+				}
+			case "u":
+				var upd struct {
+					N  string `json:"n"`
+					At string `json:"at"`
+					TS int64  `json:"ts"`
+					K  string `json:"k"`
+				}
+				if json.Unmarshal(item, &upd) != nil || upd.N == "" {
+					continue
+				}
+				if rn, ok := rawByID[upd.N]; ok {
+					if upd.At != "" {
+						rn.A = upd.At
+					}
+					if upd.TS > 0 {
+						rn.TS = upd.TS
+					}
+					if upd.K != "" {
+						rn.K = upd.K
+					}
+					rawByID[upd.N] = rn
+				}
+			case "d":
+				var del struct {
+					N string `json:"n"`
+				}
+				if json.Unmarshal(item, &del) != nil || del.N == "" {
+					continue
+				}
+				if _, ok := rawByID[del.N]; ok {
+					delete(rawByID, del.N)
+					deleted++
+				}
+			}
+		}
+		if packet.Wait != "" || packet.SN == "" || packet.SN == sn || len(packet.Actions) == 0 {
+			break
+		}
+		sn = packet.SN
+	}
+	return deleted, nil
+}
+
+func pruneDetachedRawNodes(rawByID map[string]rawNode, rootID string) {
+	if rootID == "" {
+		return
+	}
+	reachable := map[string]bool{rootID: true}
+	changed := true
+	for changed {
+		changed = false
+		for id, rn := range rawByID {
+			if !reachable[id] && reachable[rn.P] {
+				reachable[id] = true
+				changed = true
+			}
+		}
+	}
+	for id := range rawByID {
+		if !reachable[id] {
+			delete(rawByID, id)
+		}
+	}
+}
+
 func (c *Client) Scan(ctx context.Context, link Link) (Folder, error) {
 	ctx = cloud.EnsureInlineRetryBudget(ctx, cloud.DefaultScanInlineRetryBudget)
 	var response struct {
-		Nodes []struct {
-			H  string `json:"h"`
-			P  string `json:"p"`
-			T  int    `json:"t"`
-			S  int64  `json:"s"`
-			TS int64  `json:"ts"`
-			K  string `json:"k"`
-			A  string `json:"a"`
-		} `json:"f"`
+		Nodes []rawNode `json:"f"`
+		SN    string    `json:"sn"`
+		Gen   string    `json:"gen"`
+		Noc   any       `json:"noc"`
 	}
-	if err := c.request(ctx, link.ID, map[string]any{"a": "f", "c": 1, "ca": 1, "r": 1}, &response); err != nil {
+	// Deliberately omit "ca": 1 so MEGA returns a live uncached tree ("noc": 1)
+	// instead of a stale pre-cached snapshot that requires /sc delta replay.
+	if err := c.request(ctx, link.ID, map[string]any{"a": "f", "c": 1, "r": 1}, &response); err != nil {
 		return Folder{}, err
 	}
 	if len(response.Nodes) == 0 {
 		return Folder{}, errors.New("分享文件夹没有返回目录信息")
 	}
-	share, _ := aes.NewCipher(link.Key)
-	nodes := make(map[string]Node, len(response.Nodes))
+	rawByID := make(map[string]rawNode, len(response.Nodes))
 	for _, raw := range response.Nodes {
 		if raw.T != 0 && raw.T != 1 {
 			continue
@@ -198,6 +378,33 @@ func (c *Client) Scan(ctx context.Context, link Link) (Folder, error) {
 		if !handlePattern.MatchString(raw.H) || raw.S < 0 {
 			return Folder{}, errors.New("MEGA 返回了无效的节点信息")
 		}
+		if _, exists := rawByID[raw.H]; exists {
+			return Folder{}, errors.New("MEGA 返回了重复节点")
+		}
+		rawByID[raw.H] = raw
+	}
+	var rootID string
+	for _, raw := range rawByID {
+		if _, exists := rawByID[raw.P]; !exists && raw.T == 1 {
+			if rootID == "" {
+				rootID = raw.H
+			}
+		}
+	}
+	// Fallback safety net: if MEGA still serves a pre-cached snapshot ("gen" set without "noc"),
+	// replay pending /sc actionpackets so newly added/updated/deleted nodes are never missed.
+	if strings.TrimSpace(response.Gen) != "" && response.SN != "" && response.Noc == nil {
+		deleted, err := c.catchUpDeltas(ctx, link.ID, response.SN, rawByID)
+		if err != nil {
+			return Folder{}, err
+		}
+		if deleted > 0 {
+			pruneDetachedRawNodes(rawByID, rootID)
+		}
+	}
+	share, _ := aes.NewCipher(link.Key)
+	nodes := make(map[string]Node, len(rawByID))
+	for _, raw := range rawByID {
 		var key []byte
 		var name string
 		for _, alternative := range strings.Split(raw.K, "/") {
@@ -210,9 +417,6 @@ func (c *Client) Scan(ctx context.Context, link Link) (Folder, error) {
 			if err == nil {
 				break
 			}
-		}
-		if _, exists := nodes[raw.H]; exists {
-			return Folder{}, errors.New("MEGA 返回了重复节点")
 		}
 		nodeURL := ""
 		if link.URL != "" {
