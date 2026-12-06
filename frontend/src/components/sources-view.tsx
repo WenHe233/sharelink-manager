@@ -58,7 +58,15 @@ import {
   type Source,
   type Watch,
 } from "@/lib/api";
-import { bytes, cn, count, errorText, fullDate, relative } from "@/lib/utils";
+import {
+  bytes,
+  cn,
+  count,
+  errorKindLabel,
+  errorText,
+  fullDate,
+  relative,
+} from "@/lib/utils";
 
 const WatchDialog = lazy(() =>
   import("@/components/watch-dialog").then((m) => ({ default: m.WatchDialog })),
@@ -825,11 +833,33 @@ export function SourcesView({
 
                 {source.error && !source.errorIgnored ? (
                   <div className="source-error">
-                    <span>{source.error}</span>
+                    <span title={source.error}>
+                      {errorKindLabel(source.failureKind) && (
+                        <span className="error-kind-tag">
+                          {errorKindLabel(source.failureKind)}
+                        </span>
+                      )}
+                      {source.error}
+                    </span>
                     <div className="source-error-actions">
                       <button type="button" onClick={() => setNotice(source)}>
                         <Info size={12} />
                         详情
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const label = errorKindLabel(source.failureKind);
+                          const text = label
+                            ? `[${label}] ${source.name} — ${source.error}`
+                            : `${source.name} — ${source.error}`;
+                          void copyText(text)
+                            .then(() => toast.success("已复制错误详情"))
+                            .catch((e) => toast.error(errorText(e)));
+                        }}
+                      >
+                        <Copy size={12} />
+                        复制错误
                       </button>
                       {supportsPwd && source.failureKind === "auth" && (
                         <button

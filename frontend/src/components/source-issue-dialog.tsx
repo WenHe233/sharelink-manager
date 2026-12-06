@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   FolderOpen,
@@ -11,8 +12,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, type Source } from "@/lib/api";
-import { errorText } from "@/lib/utils";
+import { api, copyText, type Source } from "@/lib/api";
+import { errorKindLabel, errorText } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { ProviderBadge, providerSupportsPassword } from "@/components/common";
@@ -121,6 +122,29 @@ export function SourceIssueDialog({
       <div className="mb-3 flex items-center gap-2 flex-wrap">
         <ProviderBadge provider={source.provider} compact />
         <strong className="text-sm text-foreground">{source.name}</strong>
+        {errorKindLabel(source.failureKind) && (
+          <span className="error-kind-tag">
+            {errorKindLabel(source.failureKind)}
+          </span>
+        )}
+        {source.error && (
+          <button
+            type="button"
+            className="error-copy-btn ml-auto"
+            onClick={() => {
+              const label = errorKindLabel(source.failureKind);
+              const text = label
+                ? `[${label}] ${source.name} — ${source.error}`
+                : `${source.name} — ${source.error}`;
+              void copyText(text)
+                .then(() => toast.success("已复制错误详情"))
+                .catch((e) => toast.error(errorText(e)));
+            }}
+          >
+            <Copy size={12} />
+            <span>复制错误</span>
+          </button>
+        )}
       </div>
 
       <p className="source-notice-text">{source.error}</p>

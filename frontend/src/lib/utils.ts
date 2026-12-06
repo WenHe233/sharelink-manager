@@ -50,3 +50,23 @@ export function relative(value: number, fallback = "尚未扫描"): string {
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
+
+const ERROR_KIND_LABELS: Record<string, string> = {
+  network: "网络故障",
+  timeout: "连接超时",
+  server: "服务端异常",
+  throttled: "触发限流",
+  quota: "配额受限",
+  auth: "权限不足",
+  missing: "资源失效",
+  changed: "文件已变",
+  integrity: "校验失败",
+  local: "本地错误",
+  protocol: "协议异常",
+  unknown: "未知错误",
+};
+
+export function errorKindLabel(kind?: string): string {
+  if (!kind) return "";
+  return ERROR_KIND_LABELS[kind] ?? "";
+}

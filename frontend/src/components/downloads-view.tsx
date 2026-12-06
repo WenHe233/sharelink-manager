@@ -57,7 +57,7 @@ import {
   type Source,
 } from "@/lib/api";
 import { getFileIcon, getFileIconClass } from "@/lib/file-icons";
-import { bytes, cn, date, errorText, fullDate } from "@/lib/utils";
+import { bytes, cn, date, errorKindLabel, errorText, fullDate } from "@/lib/utils";
 
 export interface DownloadsViewProps {
   snapshot: Snapshot;
@@ -590,6 +590,18 @@ export function DownloadsView({
     }
   };
 
+  const copyDownloadError = async (d: Download) => {
+    if (!d.error) return;
+    const label = errorKindLabel(d.errorKind);
+    const payload = label ? `[${label}] ${d.name} — ${d.error}` : `${d.name} — ${d.error}`;
+    try {
+      await api.copyText(payload);
+      toast.success("已复制错误详情");
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+
   const refreshSourceForItem = async (d: Download) => {
     setBusyIds((prev) => (prev.includes(d.id) ? prev : [...prev, d.id]));
     try {
@@ -748,6 +760,14 @@ export function DownloadsView({
       icon: <Copy size={14} />,
       onSelect: () => void copyLocalPath(d),
     });
+
+    if (d.error) {
+      menu.push({
+        label: "复制错误详情",
+        icon: <CircleAlert size={14} />,
+        onSelect: () => void copyDownloadError(d),
+      });
+    }
 
     if (onJumpSource && d.sourceId) {
       menu.push({
@@ -1274,7 +1294,26 @@ export function DownloadsView({
                         {d.error && (
                           <div className="download-error">
                             <CircleAlert size={13} className="shrink-0" />
-                            <span>{d.error}</span>
+                            <div className="download-error-body">
+                              {errorKindLabel(d.errorKind) && (
+                                <span className="error-kind-tag">
+                                  {errorKindLabel(d.errorKind)}
+                                </span>
+                              )}
+                              <span className="download-error-text">
+                                {d.error}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="error-copy-btn"
+                              title="复制错误详情"
+                              aria-label={`复制 ${d.name} 错误详情`}
+                              onClick={() => void copyDownloadError(d)}
+                            >
+                              <Copy size={12} />
+                              <span>复制错误</span>
+                            </button>
                           </div>
                         )}
 
