@@ -1,4 +1,4 @@
-sharelink-manager 1.2.1
+sharelink-manager 1.2.2
 Windows 10 / 11，64 位
 
 打开方式
