@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,11 +28,7 @@ const (
 )
 
 func localFileError(action string, err error) error {
-	return &cloud.TransferError{
-		Kind:    "local",
-		Message: fmt.Sprintf("%s失败，请检查下载目录权限与磁盘空间：%v", action, err),
-		Cause:   err,
-	}
+	return cloud.LocalError(err, action+"失败")
 }
 
 func (c *Client) fetchItemMetadata(ctx context.Context, n cloud.Node) (driveItem, remoteData, error) {
@@ -53,7 +50,7 @@ func (c *Client) fetchItemMetadata(ctx context.Context, n cloud.Node) (driveItem
 		return driveItem{}, rd, err
 	}
 	if item.Size != n.Size {
-		return item, rd, &cloud.TransferError{Kind: "changed", Message: "远端文件大小已变化，请更新索引后重新加入下载"}
+		return item, rd, &cloud.TransferError{Kind: "changed", Message: fmt.Sprintf("远端文件大小已变化（索引 %d 字节，远端 %d 字节），请更新索引后重新加入下载", n.Size, item.Size)}
 	}
 	if n.Version != "" {
 		latestVer := contentVersion(item.CTag, item.ETag, item.primaryHash(), item.LastModifiedDateTime, item.Size)
@@ -93,7 +90,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 		return "", localFileError("读取下载临时文件信息", err)
 	}
 	if !stat.Mode().IsRegular() || stat.Size() > n.Size {
-		return "", errors.New("下载临时文件无效，请移除任务后重新添加")
+		return "", &cloud.TransferError{Kind: "local", Message: fmt.Sprintf("下载临时文件无效（本地 %d 字节，索引 %d 字节），请移除任务后重新添加", stat.Size(), n.Size)}
 	}
 	offset := stat.Size()
 	progress(offset, false)
@@ -127,14 +124,16 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 	for offset < n.Size {
 		start := offset
 		end := min(offset+downloadChunkSize, n.Size) - 1
+		host := cloud.URLHost(dlURL)
 		requestCtx, cancel := context.WithCancel(ctx)
-		idle := time.AfterFunc(2*time.Minute, cancel)
+		var headerTimedOut atomic.Bool
+		idle := time.AfterFunc(2*time.Minute, func() { headerTimedOut.Store(true); cancel() })
 		req, e := http.NewRequestWithContext(requestCtx, http.MethodGet, dlURL, nil)
 		if e != nil {
 			idle.Stop()
 			cancel()
 			_ = flushIfDirty()
-			return "", errors.New("下载地址无效")
+			return "", &cloud.TransferError{Kind: "protocol", Message: "下载地址无效"}
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 		req.Header.Set("User-Agent", userAgent)
@@ -149,7 +148,10 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			}
 			if failures >= 2 {
 				_ = flushIfDirty()
-				return "", cloud.NetworkError(ctx, e, "下载连接中断，请稍后继续")
+				if headerTimedOut.Load() {
+					return "", cloud.HeaderTimeoutError(host, 2*time.Minute)
+				}
+				return "", cloud.NetworkErrorWithHost(ctx, e, host, "下载连接中断，请稍后继续")
 			}
 			failures++
 			timer := time.NewTimer(time.Duration(failures) * time.Second)
@@ -168,6 +170,11 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			dlURL = item.downloadURL()
 			continue
 		}
+		if resp.Request != nil && resp.Request.URL != nil {
+			if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+				host = rh
+			}
+		}
 		status := resp.StatusCode
 		idle.Stop()
 		if status == 401 || status == 403 || status == 404 {
@@ -175,7 +182,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			cancel()
 			if authRefresh {
 				_ = flushIfDirty()
-				return "", statusToError(status, resp.Header.Get("Retry-After"))
+				return "", statusToErrorWithHost(status, resp.Header.Get("Retry-After"), host)
 			}
 			authRefresh = true
 			item, rd, err = c.fetchItemMetadata(ctx, n)
@@ -192,11 +199,11 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			cancel()
 			if deadline := cloud.RetryAfter(delay, time.Now()); deadline > time.Now().Unix() {
 				_ = flushIfDirty()
-				return "", statusToError(status, delay)
+				return "", statusToErrorWithHost(status, delay, host)
 			}
 			if failures >= 2 {
 				_ = flushIfDirty()
-				return "", statusToError(status, delay)
+				return "", statusToErrorWithHost(status, delay, host)
 			}
 			failures++
 			timer := time.NewTimer(time.Duration(failures) * time.Second)
@@ -214,11 +221,11 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 		switch status {
 		case http.StatusPartialContent:
 			expected := fmt.Sprintf("bytes %d-%d/%d", start, end, n.Size)
-			if resp.Header.Get("Content-Range") != expected {
+			if got := resp.Header.Get("Content-Range"); got != expected {
 				resp.Body.Close()
 				cancel()
 				_ = flushIfDirty()
-				return "", errors.New("下载服务器返回了错误的续传范围")
+				return "", &cloud.TransferError{Kind: "protocol", Message: fmt.Sprintf("下载服务器返回了错误的续传范围（节点 %s，预期 %s，实际 %q）", host, expected, got)}
 			}
 		case http.StatusOK:
 			if err = f.Truncate(0); err == nil {
@@ -238,10 +245,10 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 			resp.Body.Close()
 			cancel()
 			_ = flushIfDirty()
-			return "", statusToError(status, retryAfter)
+			return "", statusToErrorWithHost(status, retryAfter, host)
 		}
 
-		readErr := cloud.CopyPayload(ctx, resp.Body, f, want, limiter, cancel, func(nread int64) { offset += nread; progress(offset, false) })
+		readErr := cloud.CopyPayloadForHost(ctx, host, resp.Body, f, want, limiter, cancel, func(nread int64) { offset += nread; progress(offset, false) })
 		resp.Body.Close()
 		cancel()
 		if readErr != nil {
@@ -293,7 +300,7 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 		return "", localFileError("读取下载临时文件大小", err)
 	}
 	if stat.Size() != n.Size {
-		return "", errors.New("下载文件长度不匹配")
+		return "", &cloud.TransferError{Kind: "integrity", Message: fmt.Sprintf("下载文件长度不匹配（预期 %d 字节，实际 %d 字节）", n.Size, stat.Size())}
 	}
 
 	qx := rd.QuickXorHash
@@ -323,22 +330,25 @@ func (c *Client) Download(ctx context.Context, n cloud.Node, root *os.Root, part
 
 func verifyFileHash(ctx context.Context, f *os.File, size int64, qx, sha256Hex, sha1Hex string, verifyProgress func(done, total int64)) (string, error) {
 	var hasher hash.Hash
-	var mode, expected string
+	var algo, mode, expected string
 	var encode func([]byte) string
 
 	switch {
 	case qx != "":
 		hasher = quickxorhash.New()
+		algo = "QuickXorHash"
 		mode = "QuickXorHash 与长度"
 		expected = qx
 		encode = func(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 	case sha256Hex != "":
 		hasher = sha256.New()
+		algo = "SHA-256"
 		mode = "SHA-256 与长度"
 		expected = strings.ToLower(sha256Hex)
 		encode = func(b []byte) string { return strings.ToLower(hex.EncodeToString(b)) }
 	case sha1Hex != "":
 		hasher = sha1.New()
+		algo = "SHA-1"
 		mode = "SHA-1 与长度"
 		expected = strings.ToLower(sha1Hex)
 		encode = func(b []byte) string { return strings.ToLower(hex.EncodeToString(b)) }
@@ -381,8 +391,8 @@ func verifyFileHash(ctx context.Context, f *os.File, size int64, qx, sha256Hex, 
 	if verifyProgress != nil && lastReported < size {
 		verifyProgress(size, size)
 	}
-	if encode(hasher.Sum(nil)) != expected {
-		return "", &cloud.TransferError{Kind: "integrity", Message: "文件完整性校验失败，请移除任务后重新下载"}
+	if actual := encode(hasher.Sum(nil)); actual != expected {
+		return "", &cloud.TransferError{Kind: "integrity", Message: fmt.Sprintf("%s 校验失败（预期 %s，实际 %s），请移除任务后重新下载", algo, cloud.ShortDigest(expected), cloud.ShortDigest(actual))}
 	}
 	return mode, nil
 }

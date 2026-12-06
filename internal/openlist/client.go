@@ -44,24 +44,32 @@ func NewClient(cfg cloud.ClientConfig) (*Client, error) {
 }
 
 func (c *Client) apiError(code int, msg string, retryAfter string) error {
+	return c.apiErrorWithHost(code, msg, retryAfter, "")
+}
+
+func (c *Client) apiErrorWithHost(code int, msg, retryAfter, host string) error {
 	lower := strings.ToLower(msg)
+	hostPart := ""
+	if host != "" {
+		hostPart = "（节点 " + host + "）"
+	}
 	switch {
 	case code == 401 || code == 403 || strings.Contains(lower, "password"):
 		if c.Password == "" {
-			return &cloud.TransferError{Kind: "auth", Message: "此 OpenList / AList 目录需要访问密码，请填写分享密码"}
+			return &cloud.TransferError{Kind: "auth", Message: "此 OpenList / AList 目录需要访问密码，请填写分享密码" + hostPart}
 		}
-		return &cloud.TransferError{Kind: "auth", Message: "OpenList / AList 目录密码不正确或无权访问"}
+		return &cloud.TransferError{Kind: "auth", Message: "OpenList / AList 目录密码不正确或无权访问" + hostPart}
 	case code == 404 || strings.Contains(lower, "object not found") || strings.Contains(lower, "not found"):
-		return &cloud.TransferError{Kind: "missing", Message: "OpenList / AList 目录或文件不存在"}
+		return &cloud.TransferError{Kind: "missing", Message: "OpenList / AList 目录或文件不存在" + hostPart}
 	case code == 429:
-		return cloud.HTTPError(429, retryAfter, "OpenList / AList 请求过于频繁，请稍后重试")
+		return cloud.HTTPErrorWithHost(429, retryAfter, host, "OpenList / AList 请求过于频繁，请稍后重试")
 	case code >= 500:
-		return cloud.HTTPError(code, retryAfter, fmt.Sprintf("OpenList / AList 服务暂时不可用（%d）", code))
+		return cloud.HTTPErrorWithHost(code, retryAfter, host, fmt.Sprintf("OpenList / AList 服务暂时不可用（%d）", code))
 	default:
 		if msg != "" {
-			return &cloud.TransferError{Kind: "protocol", Message: fmt.Sprintf("OpenList / AList 返回错误（%d）：%s", code, msg)}
+			return &cloud.TransferError{Kind: "protocol", Message: fmt.Sprintf("OpenList / AList 返回错误（%d）：%s%s", code, msg, hostPart)}
 		}
-		return &cloud.TransferError{Kind: "protocol", Message: fmt.Sprintf("OpenList / AList 返回错误（%d）", code)}
+		return &cloud.TransferError{Kind: "protocol", Message: fmt.Sprintf("OpenList / AList 返回错误（%d）%s", code, hostPart)}
 	}
 }
 
@@ -104,7 +112,13 @@ func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, outD
 				attempt++
 				continue
 			}
-			return cloud.NetworkError(ctx, err, "无法连接 OpenList / AList 服务器，请检查网络或代理")
+			return cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(endpoint), "无法连接 OpenList / AList 服务器，请检查网络或代理")
+		}
+		host := cloud.URLHost(endpoint)
+		if resp.Request != nil && resp.Request.URL != nil {
+			if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+				host = rh
+			}
 		}
 		status := resp.StatusCode
 		retryAfter := resp.Header.Get("Retry-After")
@@ -120,7 +134,7 @@ func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, outD
 				continue
 			}
 			if notBefore > 0 || attempt >= 3 {
-				return c.apiError(status, "", retryAfter)
+				return c.apiErrorWithHost(status, "", retryAfter, host)
 			}
 			attempt++
 			continue
@@ -128,10 +142,10 @@ func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, outD
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return cloud.NetworkError(ctx, readErr, "读取 OpenList / AList 响应中断")
+			return cloud.NetworkErrorWithHost(ctx, readErr, host, "读取 OpenList / AList 响应中断")
 		}
 		if status < 200 || status >= 300 {
-			return c.apiError(status, "", retryAfter)
+			return c.apiErrorWithHost(status, "", retryAfter, host)
 		}
 		if len(raw) > maxJSON {
 			return errors.New("OpenList 单页响应超过大小限制")
@@ -156,10 +170,10 @@ func (c *Client) postJSON(ctx context.Context, apiPath string, payload any, outD
 					continue
 				}
 				if notBefore > 0 {
-					return c.apiError(env.Code, env.Message, retryAfter)
+					return c.apiErrorWithHost(env.Code, env.Message, retryAfter, host)
 				}
 			}
-			return c.apiError(env.Code, env.Message, retryAfter)
+			return c.apiErrorWithHost(env.Code, env.Message, retryAfter, host)
 		}
 		if outData != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 			if err := json.Unmarshal(env.Data, outData); err != nil {

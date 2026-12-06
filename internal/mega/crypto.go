@@ -113,7 +113,7 @@ func VerifyWithProgress(ctx context.Context, reader io.Reader, key []byte, size 
 		}
 		n := min(left, chunkSize)
 		if _, err := io.ReadFull(reader, buf[:n]); err != nil {
-			return fmt.Errorf("文件长度与索引不一致：%w", err)
+			return fmt.Errorf("文件长度与索引不一致（已校验 %d/%d 字节）：%w", verified, size, err)
 		}
 		var mac [16]byte
 		copy(mac[:8], key[16:24])
@@ -141,7 +141,7 @@ func VerifyWithProgress(ctx context.Context, reader io.Reader, key []byte, size 
 	binary.BigEndian.PutUint32(expected[:4], binary.BigEndian.Uint32(aggregate[:4])^binary.BigEndian.Uint32(aggregate[4:8]))
 	binary.BigEndian.PutUint32(expected[4:], binary.BigEndian.Uint32(aggregate[8:12])^binary.BigEndian.Uint32(aggregate[12:16]))
 	if subtle.ConstantTimeCompare(expected[:], key[24:32]) != 1 {
-		return errors.New("文件完整性校验失败；请删除临时文件后重新下载")
+		return fmt.Errorf("文件完整性校验失败（MAC 预期 %x，实际 %x），请删除临时文件后重新下载", key[24:32], expected[:])
 	}
 	return nil
 }

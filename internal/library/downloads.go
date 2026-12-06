@@ -885,12 +885,17 @@ func (s *Service) download(ctx context.Context, run *transfer, d Download, proxy
 	var root *os.Root
 	if err == nil {
 		root, err = os.OpenRoot(d.Directory)
+		if err != nil {
+			err = cloud.LocalError(err, fmt.Sprintf("无法打开下载目录（%s）", d.Directory))
+		}
 	}
 	if root != nil {
 		defer root.Close()
 	}
 	if err == nil {
-		err = root.MkdirAll(filepath.Dir(d.RelativePath), 0700)
+		if mkErr := root.MkdirAll(filepath.Dir(d.RelativePath), 0700); mkErr != nil {
+			err = cloud.LocalError(mkErr, "无法创建本地下载子目录")
+		}
 	}
 	if err == nil && d.Size > 0 {
 		s.mu.Lock()
@@ -1024,7 +1029,11 @@ func publishDownloadWithPolicy(ctx context.Context, root *os.Root, partial, targ
 		return nil
 	}
 	if os.IsExist(err) {
-		return errors.New("目标文件已存在，请移除本条任务后重新加入下载以使用新的文件名")
+		return &cloud.TransferError{
+			Kind:    "local",
+			Message: fmt.Sprintf("目标文件已存在（%s），请移除本条任务后重新加入下载以使用新的文件名", target),
+			Cause:   err,
+		}
 	}
 	// Removable FAT/exFAT drives cannot create hard links. Exclusive creation
 	// provides the same no-overwrite guarantee, with a streamed copy fallback.
@@ -1034,7 +1043,7 @@ func publishDownloadWithPolicy(ctx context.Context, root *os.Root, partial, targ
 	}
 	destination, err := root.OpenFile(target, flags, 0600)
 	if err != nil {
-		return fmt.Errorf("保存最终文件失败：%w", err)
+		return cloud.LocalError(err, "创建最终目标文件失败")
 	}
 	success := false
 	defer func() {
@@ -1045,7 +1054,7 @@ func publishDownloadWithPolicy(ctx context.Context, root *os.Root, partial, targ
 	}()
 	source, err := root.Open(partial)
 	if err != nil {
-		return err
+		return cloud.LocalError(err, "读取已校验的临时文件失败")
 	}
 	defer source.Close()
 	buffer := make([]byte, 256*1024)
@@ -1056,21 +1065,21 @@ func publishDownloadWithPolicy(ctx context.Context, root *os.Root, partial, targ
 		n, readErr := source.Read(buffer)
 		if n > 0 {
 			if _, err = destination.Write(buffer[:n]); err != nil {
-				return err
+				return cloud.LocalError(err, "写入最终目标文件失败")
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return readErr
+			return cloud.LocalError(readErr, "读取临时文件数据失败")
 		}
 	}
 	if err = destination.Sync(); err != nil {
-		return err
+		return cloud.LocalError(err, "落盘保存最终目标文件失败")
 	}
 	if err = destination.Close(); err != nil {
-		return err
+		return cloud.LocalError(err, "关闭最终目标文件失败")
 	}
 	success = true
 	source.Close()

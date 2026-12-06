@@ -80,17 +80,25 @@ func (c *Client) authError(status int) error {
 }
 
 func (c *Client) statusError(status int, retryAfter string) error {
+	return c.statusErrorWithHost(status, retryAfter, "")
+}
+
+func (c *Client) statusErrorWithHost(status int, retryAfter, host string) error {
+	hostPart := ""
+	if host != "" {
+		hostPart = "（节点 " + host + "）"
+	}
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return c.authError(status)
 	case http.StatusNotFound, http.StatusGone:
-		return &cloud.TransferError{Kind: "missing", Message: "WebDAV 目录或文件不存在"}
+		return &cloud.TransferError{Kind: "missing", Message: "WebDAV 目录或文件不存在" + hostPart}
 	case http.StatusPreconditionFailed:
-		return &cloud.TransferError{Kind: "changed", Message: "远端文件内容已变化，请更新索引后重新加入下载"}
+		return &cloud.TransferError{Kind: "changed", Message: "远端文件内容已变化，请更新索引后重新加入下载" + hostPart}
 	case http.StatusTooManyRequests:
-		return cloud.HTTPError(status, retryAfter, "WebDAV 请求过于频繁，请稍后重试")
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, "WebDAV 请求过于频繁，请稍后重试")
 	default:
-		return cloud.HTTPError(status, retryAfter, fmt.Sprintf("WebDAV 服务器返回 HTTP %d", status))
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, fmt.Sprintf("WebDAV 服务器返回 HTTP %d", status))
 	}
 }
 
@@ -167,7 +175,13 @@ func (c *Client) doPropfind(ctx context.Context, targetURL string, body []byte) 
 				attempt++
 				continue
 			}
-			return nil, cloud.NetworkError(ctx, err, "无法连接 WebDAV 服务器，请检查网络、代理或地址")
+			return nil, cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(targetURL), "无法连接 WebDAV 服务器，请检查网络、代理或地址")
+		}
+		host := cloud.URLHost(targetURL)
+		if resp.Request != nil && resp.Request.URL != nil {
+			if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+				host = rh
+			}
 		}
 		status := resp.StatusCode
 		retryAfter := resp.Header.Get("Retry-After")
@@ -183,19 +197,19 @@ func (c *Client) doPropfind(ctx context.Context, targetURL string, body []byte) 
 				continue
 			}
 			if notBefore > 0 || attempt >= 3 {
-				return nil, c.statusError(status, retryAfter)
+				return nil, c.statusErrorWithHost(status, retryAfter, host)
 			}
 			attempt++
 			continue
 		}
 		if status != http.StatusMultiStatus && (status < 200 || status >= 300) {
 			resp.Body.Close()
-			return nil, c.statusError(status, retryAfter)
+			return nil, c.statusErrorWithHost(status, retryAfter, host)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return nil, cloud.NetworkError(ctx, readErr, "读取 WebDAV 目录响应中断")
+			return nil, cloud.NetworkErrorWithHost(ctx, readErr, host, "读取 WebDAV 目录响应中断")
 		}
 		if len(data) > 32<<20 {
 			return nil, errors.New("WebDAV 目录响应超过大小限制")

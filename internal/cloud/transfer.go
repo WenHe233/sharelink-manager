@@ -288,6 +288,32 @@ func LocalError(err error, message string) error {
 	}
 }
 
+// HeaderTimeoutError builds a retryable timeout TransferError when waiting for HTTP response headers times out.
+func HeaderTimeoutError(host string, wait time.Duration) error {
+	dur := wait.Round(time.Second)
+	if wait < time.Second {
+		dur = wait.Round(time.Millisecond)
+	}
+	detail := fmt.Sprintf("超过 %v 未收到响应头", dur)
+	if h := strings.TrimSpace(host); h != "" {
+		detail = fmt.Sprintf("节点 %s：%s", h, detail)
+	}
+	return &TransferError{
+		Kind:    "timeout",
+		Message: appendDiagnostic("等待下载服务器响应超时，请稍后继续", detail),
+		Cause:   context.DeadlineExceeded,
+	}
+}
+
+// ShortDigest truncates long hashes/ETags for readable integrity or change diagnostics.
+func ShortDigest(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) <= 12 {
+		return v
+	}
+	return v[:12] + "…"
+}
+
 func NetworkError(ctx context.Context, err error, message string) error {
 	return NetworkErrorWithHost(ctx, err, "", message)
 }

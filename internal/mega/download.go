@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/cipher"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"github.com/WenHe233/sharelink-manager/internal/cloud"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +25,7 @@ type Progress func(done int64, verifying bool)
 type QuotaError struct {
 	RetryAfter int
 	NotBefore  int64
+	Host       string
 }
 
 func (e *QuotaError) Unwrap() error {
@@ -32,18 +33,18 @@ func (e *QuotaError) Unwrap() error {
 }
 
 func (e *QuotaError) Error() string {
-	if e.RetryAfter > 0 {
-		return fmt.Sprintf("MEGA 传输配额不足，约 %d 分钟后可重试", (e.RetryAfter+59)/60)
+	hostSuffix := ""
+	if h := strings.TrimSpace(e.Host); h != "" {
+		hostSuffix = "（节点 " + h + "）"
 	}
-	return "MEGA 传输配额不足，请稍后继续下载"
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("MEGA 传输配额不足%s，约 %d 分钟后可重试", hostSuffix, (e.RetryAfter+59)/60)
+	}
+	return fmt.Sprintf("MEGA 传输配额不足%s，请稍后继续下载", hostSuffix)
 }
 
 func localFileError(action string, err error) error {
-	return &cloud.TransferError{
-		Kind:    "local",
-		Message: fmt.Sprintf("%s失败，请检查下载目录权限与磁盘空间：%v", action, err),
-		Cause:   err,
-	}
+	return cloud.LocalError(err, action+"失败")
 }
 
 // Download writes only into an opened directory root. Existing partial plaintext
@@ -56,7 +57,7 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 	verifyProgress := cloud.DownloadVerifyProgress(options)
 	key, err := base64.RawURLEncoding.DecodeString(node.Key)
 	if err != nil || len(key) != 32 {
-		return errors.New("文件解密密钥无效，请重新扫描来源")
+		return &cloud.TransferError{Kind: "protocol", Message: "文件解密密钥无效，请重新扫描来源"}
 	}
 	f, err := root.OpenFile(partial, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -68,11 +69,11 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		return localFileError("读取下载临时文件信息", err)
 	}
 	if !stat.Mode().IsRegular() {
-		return errors.New("下载临时路径不是普通文件")
+		return &cloud.TransferError{Kind: "local", Message: "下载临时路径不是普通文件，请检查下载目录"}
 	}
 	offset := stat.Size()
 	if offset > node.Size {
-		return errors.New("临时文件大于目标文件，请删除临时文件后重试")
+		return &cloud.TransferError{Kind: "local", Message: fmt.Sprintf("本地临时文件大于目标文件（本地 %d 字节，索引 %d 字节），请删除临时文件后重试", offset, node.Size)}
 	}
 	if offset < node.Size {
 		offset -= offset % 16
@@ -92,7 +93,7 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 			return err
 		}
 		if remoteSize != node.Size {
-			return &cloud.TransferError{Kind: "changed", Message: "远端文件大小已变化，请重新扫描并加入下载"}
+			return &cloud.TransferError{Kind: "changed", Message: fmt.Sprintf("远端文件大小已变化（索引 %d 字节，远端 %d 字节），请重新扫描并加入下载", node.Size, remoteSize)}
 		}
 	}
 	lastSynced := offset
@@ -168,7 +169,7 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 		}
 		if size != node.Size {
 			_ = flushIfDirty()
-			return &cloud.TransferError{Kind: "changed", Message: "远端文件已变化，请重新扫描"}
+			return &cloud.TransferError{Kind: "changed", Message: fmt.Sprintf("远端文件大小已变化（索引 %d 字节，远端 %d 字节），请重新扫描并加入下载", node.Size, size)}
 		}
 	}
 	progress(offset, true)
@@ -188,31 +189,44 @@ func (c *Client) Download(ctx context.Context, folderID string, node Node, root 
 }
 
 func (c *Client) receiveRange(ctx context.Context, downloadURL string, start, end int64, destination io.Writer, limiter *cloud.BandwidthLimiter, progress func(int64)) error {
+	host := cloud.URLHost(downloadURL)
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, strings.TrimRight(downloadURL, "/")+fmt.Sprintf("/%d-%d", start, end), nil)
 	if err != nil {
-		return errors.New("无效的下载地址")
+		return &cloud.TransferError{Kind: "protocol", Message: "无效的 MEGA 下载地址"}
 	}
 	h := *c.HTTP
 	h.Timeout = 0
-	headerTimer := time.AfterFunc(2*time.Minute, cancel)
+	var headerTimedOut atomic.Bool
+	headerTimer := time.AfterFunc(2*time.Minute, func() { headerTimedOut.Store(true); cancel() })
 	resp, err := h.Do(req)
 	headerTimer.Stop()
 	if err != nil {
-		return cloud.NetworkError(ctx, err, "下载连接中断，请检查网络后继续")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if headerTimedOut.Load() {
+			return cloud.HeaderTimeoutError(host, 2*time.Minute)
+		}
+		return cloud.NetworkErrorWithHost(ctx, err, host, "下载连接中断，请检查网络后继续")
 	}
 	defer resp.Body.Close()
+	if resp.Request != nil && resp.Request.URL != nil {
+		if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+			host = rh
+		}
+	}
 	if resp.StatusCode == 509 || resp.StatusCode == 429 {
 		seconds, _ := strconv.Atoi(resp.Header.Get("X-Mega-Time-Left"))
 		deadline := cloud.RetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if seconds > 0 {
 			deadline = max(deadline, cloud.RetryAfter(strconv.Itoa(seconds), time.Now()))
 		}
-		return &QuotaError{RetryAfter: seconds, NotBefore: deadline}
+		return &QuotaError{RetryAfter: seconds, NotBefore: deadline, Host: host}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("下载服务器返回 HTTP %d", resp.StatusCode))
+		return cloud.HTTPErrorWithHost(resp.StatusCode, resp.Header.Get("Retry-After"), host, fmt.Sprintf("下载服务器返回 HTTP %d", resp.StatusCode))
 	}
-	return cloud.CopyPayload(ctx, resp.Body, destination, end-start+1, limiter, cancel, progress)
+	return cloud.CopyPayloadForHost(ctx, host, resp.Body, destination, end-start+1, limiter, cancel, progress)
 }

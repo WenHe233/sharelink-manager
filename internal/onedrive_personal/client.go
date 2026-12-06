@@ -188,16 +188,17 @@ func (c *Client) getBadgerToken(ctx context.Context, forceRefresh bool) (string,
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return "", cloud.NetworkError(ctx, err, "无法连接 OneDrive 个人版认证服务，请检查网络或代理")
+		return "", cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(c.badgerEndpoint()), "无法连接 OneDrive 个人版认证服务，请检查网络或代理")
 	}
 	defer resp.Body.Close()
 
+	badgerHost := cloud.URLHost(c.badgerEndpoint())
 	if resp.StatusCode != http.StatusOK {
-		return "", statusToError(resp.StatusCode, resp.Header.Get("Retry-After"))
+		return "", statusToErrorWithHost(resp.StatusCode, resp.Header.Get("Retry-After"), badgerHost)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", cloud.NetworkError(ctx, err, "读取 OneDrive 个人版认证响应中断")
+		return "", cloud.NetworkErrorWithHost(ctx, err, badgerHost, "读取 OneDrive 个人版认证响应中断")
 	}
 	var out struct {
 		Token         string `json:"token"`
@@ -222,15 +223,25 @@ func (c *Client) getBadgerToken(ctx context.Context, forceRefresh bool) (string,
 }
 
 func statusToError(status int, retryAfter string) error {
+	return statusToErrorWithHost(status, retryAfter, "")
+}
+
+func statusToErrorWithHost(status int, retryAfter, host string) error {
 	switch status {
 	case 401, 403:
-		return &cloud.TransferError{Kind: "auth", Message: "OneDrive 个人版分享需要登录权限或已取消公开访问"}
+		if host != "" {
+			return &cloud.TransferError{Kind: "auth", Message: fmt.Sprintf("OneDrive 个人版分享需要登录权限或已取消公开访问（节点 %s，HTTP %d）", host, status)}
+		}
+		return &cloud.TransferError{Kind: "auth", Message: fmt.Sprintf("OneDrive 个人版分享需要登录权限或已取消公开访问（HTTP %d）", status)}
 	case 404, 410:
-		return &cloud.TransferError{Kind: "missing", Message: "OneDrive 个人版分享链接已失效或文件已删除"}
+		if host != "" {
+			return &cloud.TransferError{Kind: "missing", Message: fmt.Sprintf("OneDrive 个人版分享链接已失效或文件已删除（节点 %s，HTTP %d）", host, status)}
+		}
+		return &cloud.TransferError{Kind: "missing", Message: fmt.Sprintf("OneDrive 个人版分享链接已失效或文件已删除（HTTP %d）", status)}
 	case 429:
-		return cloud.HTTPError(status, retryAfter, "OneDrive 个人版请求过于频繁，请稍后重试")
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, "OneDrive 个人版请求过于频繁，请稍后重试")
 	default:
-		return cloud.HTTPError(status, retryAfter, fmt.Sprintf("OneDrive 个人版返回 HTTP %d", status))
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, fmt.Sprintf("OneDrive 个人版返回 HTTP %d", status))
 	}
 }
 
@@ -276,7 +287,13 @@ func (c *Client) doJSON(ctx context.Context, targetURL string, useBadger bool, o
 				attempt++
 				continue
 			}
-			return cloud.NetworkError(ctx, err, "无法连接 OneDrive 个人版接口，请检查网络或代理")
+			return cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(targetURL), "无法连接 OneDrive 个人版接口，请检查网络或代理")
+		}
+		host := cloud.URLHost(targetURL)
+		if resp.Request != nil && resp.Request.URL != nil {
+			if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+				host = rh
+			}
 		}
 		status := resp.StatusCode
 		retryAfter := resp.Header.Get("Retry-After")
@@ -298,19 +315,19 @@ func (c *Client) doJSON(ctx context.Context, targetURL string, useBadger bool, o
 				continue
 			}
 			if notBefore > 0 || attempt >= 3 {
-				return statusToError(status, retryAfter)
+				return statusToErrorWithHost(status, retryAfter, host)
 			}
 			attempt++
 			continue
 		}
 		if status < 200 || status >= 300 {
 			resp.Body.Close()
-			return statusToError(status, retryAfter)
+			return statusToErrorWithHost(status, retryAfter, host)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return cloud.NetworkError(ctx, readErr, "读取 OneDrive 个人版目录数据中断")
+			return cloud.NetworkErrorWithHost(ctx, readErr, host, "读取 OneDrive 个人版目录数据中断")
 		}
 		if len(data) > maxJSON {
 			return errors.New("单页目录响应超过大小限制")

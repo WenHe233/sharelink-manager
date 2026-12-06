@@ -149,7 +149,13 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 				if ctx.Err() != nil {
 					return "", nil, ctx.Err()
 				}
-				return "", nil, cloud.NetworkError(ctx, err, "无法连接分享页面，请检查网络或代理")
+				return "", nil, cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(raw), "无法连接分享页面，请检查网络或代理")
+			}
+			host := cloud.URLHost(raw)
+			if resp.Request != nil && resp.Request.URL != nil {
+				if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+					host = rh
+				}
 			}
 			if resp.StatusCode == 429 || resp.StatusCode == 503 {
 				retryAfter := resp.Header.Get("Retry-After")
@@ -161,17 +167,17 @@ func (c *Client) connect(ctx context.Context) (*session, error) {
 				if waited && attempt < 2 {
 					continue
 				}
-				return "", nil, responseError(resp.StatusCode, retryAfter)
+				return "", nil, responseErrorWithHost(resp.StatusCode, retryAfter, host)
 			}
 			if resp.StatusCode != 200 {
 				retryAfter := resp.Header.Get("Retry-After")
 				resp.Body.Close()
-				return "", nil, responseError(resp.StatusCode, retryAfter)
+				return "", nil, responseErrorWithHost(resp.StatusCode, retryAfter, host)
 			}
 			data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 			resp.Body.Close()
 			if err != nil {
-				return "", nil, cloud.NetworkError(ctx, err, "分享页面读取中断")
+				return "", nil, cloud.NetworkErrorWithHost(ctx, err, host, "分享页面读取中断")
 			}
 			return resp.Request.URL.String(), data, nil
 		}
@@ -280,25 +286,27 @@ func passwordForm(data []byte) (string, url.Values, bool) {
 	return action, values, protected
 }
 
-func statusError(status int) error {
-	switch status {
-	case 401, 403:
-		return access("expired", "分享授权已失效或没有访问权限")
-	case 404, 410:
-		return access("missing", "分享链接已失效或项目已删除")
-	case 429:
-		return cloud.HTTPError(status, "", "OneDrive 请求过于频繁，请稍后重试")
-	default:
-		return cloud.HTTPError(status, "", fmt.Sprintf("OneDrive 返回 HTTP %d", status))
-	}
+func responseError(status int, retryAfter string) error {
+	return responseErrorWithHost(status, retryAfter, "")
 }
 
-func responseError(status int, retryAfter string) error {
-	err := statusError(status)
-	if failure, ok := err.(*cloud.TransferError); ok {
-		failure.NotBefore = cloud.RetryAfter(retryAfter, time.Now())
+func responseErrorWithHost(status int, retryAfter, host string) error {
+	switch status {
+	case 401, 403:
+		if host != "" {
+			return access("expired", fmt.Sprintf("分享授权已失效或没有访问权限（节点 %s，HTTP %d）", host, status))
+		}
+		return access("expired", fmt.Sprintf("分享授权已失效或没有访问权限（HTTP %d）", status))
+	case 404, 410:
+		if host != "" {
+			return access("missing", fmt.Sprintf("分享链接已失效或项目已删除（节点 %s，HTTP %d）", host, status))
+		}
+		return access("missing", fmt.Sprintf("分享链接已失效或项目已删除（HTTP %d）", status))
+	case 429:
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, "OneDrive 请求过于频繁，请稍后重试")
+	default:
+		return cloud.HTTPErrorWithHost(status, retryAfter, host, fmt.Sprintf("OneDrive 返回 HTTP %d", status))
 	}
-	return err
 }
 
 func waitRetry(ctx context.Context, value string, attempt int) error {
@@ -383,7 +391,13 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 				}
 				continue
 			}
-			return cloud.NetworkError(ctx, err, "元数据请求中断，请检查网络或代理")
+			return cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(raw), "元数据请求中断，请检查网络或代理")
+		}
+		host := cloud.URLHost(raw)
+		if resp.Request != nil && resp.Request.URL != nil {
+			if rh := cloud.URLHost(resp.Request.URL.String()); rh != "" {
+				host = rh
+			}
 		}
 		status := resp.StatusCode
 		if status == 401 || status == 403 || (status >= 200 && status < 300 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
@@ -393,7 +407,7 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 				refreshed = true
 				continue
 			}
-			return access("expired", "分享授权已失效或返回了登录页面")
+			return access("expired", fmt.Sprintf("分享授权已失效或返回了登录页面（节点 %s，HTTP %d）", host, status))
 		}
 		if status == 429 || status == 503 || status == 502 || status == 504 {
 			retry := resp.Header.Get("Retry-After")
@@ -404,16 +418,16 @@ func (c *Client) requestJSON(ctx context.Context, build func(*session) (string, 
 				}
 				continue
 			}
-			return responseError(status, retry)
+			return responseErrorWithHost(status, retry, host)
 		}
 		if status < 200 || status >= 300 {
 			resp.Body.Close()
-			return responseError(status, resp.Header.Get("Retry-After"))
+			return responseErrorWithHost(status, resp.Header.Get("Retry-After"), host)
 		}
 		rawJSON, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return cloud.NetworkError(ctx, readErr, "目录数据传输中断")
+			return cloud.NetworkErrorWithHost(ctx, readErr, host, "目录数据传输中断")
 		}
 		if len(rawJSON) > maxJSON {
 			return errors.New("单页目录响应超过大小限制")

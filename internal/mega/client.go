@@ -104,7 +104,7 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return cloud.NetworkError(ctx, err, "无法连接 MEGA，请检查网络或在设置中配置代理")
+			return cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(c.Endpoint), "无法连接 MEGA，请检查网络或在设置中配置代理")
 		}
 		if challenge := resp.Header.Get("X-Hashcash"); challenge != "" {
 			resp.Body.Close()
@@ -122,7 +122,7 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024*1024+1))
 		resp.Body.Close()
 		if readErr != nil {
-			return cloud.NetworkError(ctx, readErr, "读取 MEGA 响应失败，请重试")
+			return cloud.NetworkErrorWithHost(ctx, readErr, cloud.URLHost(c.Endpoint), "读取 MEGA 响应失败，请重试")
 		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			retryAfter := resp.Header.Get("Retry-After")
@@ -136,13 +136,13 @@ func (c *Client) request(ctx context.Context, folder string, command any, result
 				continue
 			}
 			if notBefore > 0 || attempt >= 3 {
-				return cloud.HTTPError(resp.StatusCode, retryAfter, fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+				return cloud.HTTPErrorWithHost(resp.StatusCode, retryAfter, cloud.URLHost(c.Endpoint), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
 			}
 			attempt++
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			return cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 请求失败（HTTP %d）", resp.StatusCode))
+			return cloud.HTTPErrorWithHost(resp.StatusCode, resp.Header.Get("Retry-After"), cloud.URLHost(c.Endpoint), fmt.Sprintf("MEGA 请求失败（HTTP %d）", resp.StatusCode))
 		}
 		if len(data) > 256*1024*1024 {
 			return errors.New("目录响应超过 256 MiB，无法处理")
@@ -226,21 +226,21 @@ func (c *Client) catchUpDeltas(ctx context.Context, folder, sn string, rawByID m
 				if ctx.Err() != nil {
 					return deleted, ctx.Err()
 				}
-				return deleted, cloud.NetworkError(ctx, err, "无法同步 MEGA 最新目录变更，请稍后重试")
+				return deleted, cloud.NetworkErrorWithHost(ctx, err, cloud.URLHost(scURL), "无法同步 MEGA 最新目录变更，请稍后重试")
 			}
 			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024*1024+1))
 			resp.Body.Close()
 			if readErr != nil {
-				return deleted, cloud.NetworkError(ctx, readErr, "读取 MEGA 目录变更响应失败，请重试")
+				return deleted, cloud.NetworkErrorWithHost(ctx, readErr, cloud.URLHost(scURL), "读取 MEGA 目录变更响应失败，请重试")
 			}
 			if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 				if attempt < 2 {
 					continue
 				}
-				return deleted, cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
+				return deleted, cloud.HTTPErrorWithHost(resp.StatusCode, resp.Header.Get("Retry-After"), cloud.URLHost(scURL), fmt.Sprintf("MEGA 服务暂时不可用（HTTP %d）", resp.StatusCode))
 			}
 			if resp.StatusCode != http.StatusOK {
-				return deleted, cloud.HTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), fmt.Sprintf("MEGA 目录变更同步失败（HTTP %d）", resp.StatusCode))
+				return deleted, cloud.HTTPErrorWithHost(resp.StatusCode, resp.Header.Get("Retry-After"), cloud.URLHost(scURL), fmt.Sprintf("MEGA 目录变更同步失败（HTTP %d）", resp.StatusCode))
 			}
 			if len(body) > 64*1024*1024 {
 				return deleted, errors.New("目录变更响应超过 64 MiB，无法处理")
