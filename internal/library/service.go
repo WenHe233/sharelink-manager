@@ -889,7 +889,7 @@ func (s *Service) overlayLiveTransfers(items []Download) {
 }
 
 func (s *Service) Snapshot() (Snapshot, error) {
-	result := Snapshot{DataDir: s.store.Dir, Version: "1.2.0"}
+	result := Snapshot{DataDir: s.store.Dir, Version: "1.2.1"}
 	var err error
 	if result.Sources, err = s.store.Sources(); err != nil {
 		return result, err

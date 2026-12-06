@@ -11,7 +11,7 @@
   },
   "info": {
     "productName": "sharelink-manager",
-    "productVersion": "1.2.0",
+    "productVersion": "1.2.1",
     "copyright": "sharelink-manager contributors",
     "comments": "Local manager for MEGA, OneDrive, Google Drive, Nextcloud, OpenList, and WebDAV public folder shares"
   }
