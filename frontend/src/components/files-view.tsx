@@ -85,6 +85,7 @@ import {
   type Watch,
 } from "@/lib/api";
 import { bytes, cn, count, date, errorText, fullDate } from "@/lib/utils";
+import { useColumnWidths, type ColumnSpec } from "@/lib/use-column-widths";
 
 const WatchDialog = lazy(() =>
   import("@/components/watch-dialog").then((m) => ({ default: m.WatchDialog })),
@@ -117,6 +118,24 @@ export interface FilesViewProps {
   /** Whether FilesView is the currently visible view (gates global window shortcuts while kept mounted). */
   active?: boolean;
 }
+
+const EXPLORER_COL_SPECS = {
+  name: { min: 180, max: 1200 },
+  source: { min: 88, max: 320, defaultWidth: 132 },
+  size: { min: 92, max: 280, defaultWidth: 148 },
+  date: { min: 120, max: 240, defaultWidth: 148 },
+} satisfies Record<string, ColumnSpec>;
+
+const SOURCE_COL_SPECS = {
+  name: { min: 180, max: 1200 },
+  contents: { min: 96, max: 240, defaultWidth: 140 },
+  size: { min: 84, max: 220, defaultWidth: 112 },
+  date: { min: 120, max: 240, defaultWidth: 148 },
+} satisfies Record<string, ColumnSpec>;
+
+const EXPLORER_CHECK_COL_WIDTH = 44;
+const EXPLORER_ACTION_COL_WIDTH = 140;
+const SOURCE_ACTION_COL_WIDTH = 112;
 
 const categories = [
   { id: "", label: "全部类型" },
@@ -1094,14 +1113,56 @@ export function FilesView({
     [snapshot.sources, sort],
   );
 
-  // Column sort helpers
-  const toggleNameSort = () => setSort(sort === "name" ? "name-desc" : "name");
-  const selectSizeSort = () => setSort("size");
+  const explorerCols = useColumnWidths(
+    "sharelink.tableColWidths.v1.explorer",
+    EXPLORER_COL_SPECS,
+    "name",
+  );
+  const sourceCols = useColumnWidths(
+    "sharelink.tableColWidths.v1.sources",
+    SOURCE_COL_SPECS,
+    "name",
+  );
+
+  // Column sort helpers (ignore click immediately after column resize drag)
+  const toggleNameSort = () => {
+    if (explorerCols.wasJustResized() || sourceCols.wasJustResized()) return;
+    setSort(sort === "name" ? "name-desc" : "name");
+  };
+  const selectSizeSort = () => {
+    if (explorerCols.wasJustResized() || sourceCols.wasJustResized()) return;
+    setSort("size");
+  };
   const cycleDateSort = () => {
+    if (explorerCols.wasJustResized() || sourceCols.wasJustResized()) return;
     if (sort === "modified") setSort("changed");
     else if (sort === "changed") setSort("newest");
     else setSort("modified");
   };
+
+  const showSourceCol = searching && !sourceId;
+  const expNameW = explorerCols.widths.name;
+  const expSourceW = explorerCols.getWidth("source") ?? 132;
+  const expSizeW = explorerCols.getWidth("size") ?? 148;
+  const expDateW = explorerCols.getWidth("date") ?? 148;
+  const expTableWidth =
+    expNameW != null
+      ? EXPLORER_CHECK_COL_WIDTH +
+        expNameW +
+        (showSourceCol ? expSourceW : 0) +
+        expSizeW +
+        expDateW +
+        EXPLORER_ACTION_COL_WIDTH
+      : undefined;
+
+  const srcNameW = sourceCols.widths.name;
+  const srcContentsW = sourceCols.getWidth("contents") ?? 140;
+  const srcSizeW = sourceCols.getWidth("size") ?? 112;
+  const srcDateW = sourceCols.getWidth("date") ?? 148;
+  const srcTableWidth =
+    srcNameW != null
+      ? srcNameW + srcContentsW + srcSizeW + srcDateW + SOURCE_ACTION_COL_WIDTH
+      : undefined;
 
   const dateColumnLabel =
     sort === "newest"
@@ -1794,10 +1855,32 @@ export function FilesView({
         ) : sourceOverview ? (
           sources.length ? (
             <div className="table-scroll">
-              <table className="file-table source-table">
+              <table
+                className="file-table source-table"
+                style={
+                  srcTableWidth ? { width: `${srcTableWidth}px` } : undefined
+                }
+              >
+                <colgroup>
+                  <col
+                    style={
+                      srcNameW != null ? { width: `${srcNameW}px` } : undefined
+                    }
+                  />
+                  <col style={{ width: `${srcContentsW}px` }} />
+                  <col style={{ width: `${srcSizeW}px` }} />
+                  <col style={{ width: `${srcDateW}px` }} />
+                  <col
+                    style={
+                      srcNameW != null
+                        ? undefined
+                        : { width: `${SOURCE_ACTION_COL_WIDTH}px` }
+                    }
+                  />
+                </colgroup>
                 <thead>
                   <tr>
-                    <th>
+                    <th className="resizable-th" data-col="name">
                       <button
                         type="button"
                         className={cn(
@@ -1810,9 +1893,51 @@ export function FilesView({
                         {sort === "name" && <ArrowUp size={12} />}
                         {sort === "name-desc" && <ArrowDown size={12} />}
                       </button>
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="调整来源列宽"
+                        tabIndex={0}
+                        title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                        className={cn(
+                          "col-resizer",
+                          sourceCols.resizingCol === "name" && "resizing",
+                        )}
+                        onPointerDown={(e) => sourceCols.startResize("name", e)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          sourceCols.resetColumn("name", e.shiftKey);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => sourceCols.handleKeyResize("name", e)}
+                      />
                     </th>
-                    <th className="contents-col">内容</th>
-                    <th className="size-col">
+                    <th className="contents-col resizable-th" data-col="contents">
+                      内容
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="调整内容列宽"
+                        tabIndex={0}
+                        title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                        className={cn(
+                          "col-resizer",
+                          sourceCols.resizingCol === "contents" && "resizing",
+                        )}
+                        onPointerDown={(e) =>
+                          sourceCols.startResize("contents", e)
+                        }
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          sourceCols.resetColumn("contents", e.shiftKey);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) =>
+                          sourceCols.handleKeyResize("contents", e)
+                        }
+                      />
+                    </th>
+                    <th className="size-col resizable-th" data-col="size">
                       <button
                         type="button"
                         className={cn(
@@ -1824,8 +1949,26 @@ export function FilesView({
                         大小
                         {sort === "size" && <ArrowDown size={12} />}
                       </button>
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="调整大小列宽"
+                        tabIndex={0}
+                        title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                        className={cn(
+                          "col-resizer",
+                          sourceCols.resizingCol === "size" && "resizing",
+                        )}
+                        onPointerDown={(e) => sourceCols.startResize("size", e)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          sourceCols.resetColumn("size", e.shiftKey);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => sourceCols.handleKeyResize("size", e)}
+                      />
                     </th>
-                    <th className="date-col">
+                    <th className="date-col resizable-th" data-col="date">
                       <button
                         type="button"
                         className={cn(
@@ -1840,8 +1983,26 @@ export function FilesView({
                           <ArrowDown size={12} />
                         )}
                       </button>
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="调整时间列宽"
+                        tabIndex={0}
+                        title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                        className={cn(
+                          "col-resizer",
+                          sourceCols.resizingCol === "date" && "resizing",
+                        )}
+                        onPointerDown={(e) => sourceCols.startResize("date", e)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          sourceCols.resetColumn("date", e.shiftKey);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => sourceCols.handleKeyResize("date", e)}
+                      />
                     </th>
-                    <th className="action-col w-[112px]">
+                    <th className="action-col">
                       <span className="sr-only">操作</span>
                     </th>
                   </tr>
@@ -2017,7 +2178,30 @@ export function FilesView({
           />
         ) : (
           <div className={cn("table-scroll", loading && "is-loading")}>
-            <table className="file-table explorer-table">
+            <table
+              className="file-table explorer-table"
+              style={
+                expTableWidth ? { width: `${expTableWidth}px` } : undefined
+              }
+            >
+              <colgroup>
+                <col style={{ width: `${EXPLORER_CHECK_COL_WIDTH}px` }} />
+                <col
+                  style={
+                    expNameW != null ? { width: `${expNameW}px` } : undefined
+                  }
+                />
+                {showSourceCol && <col style={{ width: `${expSourceW}px` }} />}
+                <col style={{ width: `${expSizeW}px` }} />
+                <col style={{ width: `${expDateW}px` }} />
+                <col
+                  style={
+                    expNameW != null
+                      ? undefined
+                      : { width: `${EXPLORER_ACTION_COL_WIDTH}px` }
+                  }
+                />
+              </colgroup>
               <thead>
                 <tr>
                   <th className="check-cell">
@@ -2031,7 +2215,7 @@ export function FilesView({
                       label="选择本页全部"
                     />
                   </th>
-                  <th className="name-col">
+                  <th className="name-col resizable-th" data-col="name">
                     <button
                       type="button"
                       className={cn(
@@ -2044,11 +2228,53 @@ export function FilesView({
                       {sort === "name" && <ArrowUp size={12} />}
                       {sort === "name-desc" && <ArrowDown size={12} />}
                     </button>
+                    <span
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="调整名称列宽"
+                      tabIndex={0}
+                      title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                      className={cn(
+                        "col-resizer",
+                        explorerCols.resizingCol === "name" && "resizing",
+                      )}
+                      onPointerDown={(e) => explorerCols.startResize("name", e)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        explorerCols.resetColumn("name", e.shiftKey);
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => explorerCols.handleKeyResize("name", e)}
+                    />
                   </th>
-                  {searching && !sourceId && (
-                    <th className="source-col">来源</th>
+                  {showSourceCol && (
+                    <th className="source-col resizable-th" data-col="source">
+                      来源
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="调整来源列宽"
+                        tabIndex={0}
+                        title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                        className={cn(
+                          "col-resizer",
+                          explorerCols.resizingCol === "source" && "resizing",
+                        )}
+                        onPointerDown={(e) =>
+                          explorerCols.startResize("source", e)
+                        }
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          explorerCols.resetColumn("source", e.shiftKey);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) =>
+                          explorerCols.handleKeyResize("source", e)
+                        }
+                      />
+                    </th>
                   )}
-                  <th className="size-col w-[144px]">
+                  <th className="size-col resizable-th" data-col="size">
                     <button
                       type="button"
                       className={cn(
@@ -2060,8 +2286,26 @@ export function FilesView({
                       大小
                       {sort === "size" && <ArrowDown size={12} />}
                     </button>
+                    <span
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="调整大小列宽"
+                      tabIndex={0}
+                      title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                      className={cn(
+                        "col-resizer",
+                        explorerCols.resizingCol === "size" && "resizing",
+                      )}
+                      onPointerDown={(e) => explorerCols.startResize("size", e)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        explorerCols.resetColumn("size", e.shiftKey);
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => explorerCols.handleKeyResize("size", e)}
+                    />
                   </th>
-                  <th className="date-col">
+                  <th className="date-col resizable-th" data-col="date">
                     <button
                       type="button"
                       className={cn(
@@ -2076,8 +2320,26 @@ export function FilesView({
                         <ArrowDown size={12} />
                       )}
                     </button>
+                    <span
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="调整时间列宽"
+                      tabIndex={0}
+                      title="拖拽调整列宽，双击恢复默认（Shift+双击重置全部）"
+                      className={cn(
+                        "col-resizer",
+                        explorerCols.resizingCol === "date" && "resizing",
+                      )}
+                      onPointerDown={(e) => explorerCols.startResize("date", e)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        explorerCols.resetColumn("date", e.shiftKey);
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => explorerCols.handleKeyResize("date", e)}
+                    />
                   </th>
-                  <th className="action-col w-[136px]">
+                  <th className="action-col">
                     <span className="sr-only">操作</span>
                   </th>
                 </tr>
@@ -2240,10 +2502,10 @@ export function FilesView({
                           </div>
                         </div>
                       </td>
-                      {searching && !sourceId && (
-                        <td>
+                      {showSourceCol && (
+                        <td className="source-cell-truncate">
                           <span
-                            className="source-pill"
+                            className="source-pill max-w-full truncate"
                             title={entry.sourceName}
                           >
                             {entry.sourceName}
@@ -2379,13 +2641,28 @@ export function FilesView({
         )}
 
         <div className="table-footer">
-          <span>
+          <span className="inline-flex items-center gap-2">
             {sourceOverview
               ? `${sources.length} 个来源`
               : result.total
                 ? `第 ${page * pageSize + 1}–${Math.min((page + 1) * pageSize, result.total)} 项，共 ${count(result.total)} 项`
                 : "0 项"}
             {loading && <Loader2 size={12} className="animate-spin" />}
+            {(sourceOverview
+              ? sourceCols.hasCustomWidths
+              : explorerCols.hasCustomWidths) && (
+              <button
+                type="button"
+                className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                onClick={() =>
+                  sourceOverview
+                    ? sourceCols.resetAll()
+                    : explorerCols.resetAll()
+                }
+              >
+                重置列宽
+              </button>
+            )}
           </span>
           {!sourceOverview && (
             <div className="flex items-center gap-2">
