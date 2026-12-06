@@ -58,7 +58,7 @@ import {
   type Source,
   type Watch,
 } from "@/lib/api";
-import { bytes, cn, count, errorText, relative } from "@/lib/utils";
+import { bytes, cn, count, errorText, fullDate, relative } from "@/lib/utils";
 
 const WatchDialog = lazy(() =>
   import("@/components/watch-dialog").then((m) => ({ default: m.WatchDialog })),
@@ -852,11 +852,17 @@ export function SourcesView({
                 ) : (
                   <div className="source-scan-note">
                     <span className="online-dot" />
-                    {source.status === "scanning"
-                      ? "正在读取文件名与目录结构…"
-                      : source.lastScan
-                        ? `上次更新 ${relative(source.lastScan)}`
-                        : "等待首次扫描"}
+                    <span
+                      title={
+                        source.lastScan ? fullDate(source.lastScan) : undefined
+                      }
+                    >
+                      {source.status === "scanning"
+                        ? "正在读取文件名与目录结构…"
+                        : source.lastScan
+                          ? `上次更新 ${relative(source.lastScan)}`
+                          : "等待首次扫描"}
+                    </span>
                     {!source.autoScan && (
                       <span className="manual-tag">仅手动</span>
                     )}

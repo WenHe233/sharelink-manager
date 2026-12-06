@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { Badge, Empty, SectionHeading } from "@/components/common";
 import { api, type Activity, type ActivityPage, type Snapshot } from "@/lib/api";
-import { cn, date, errorText } from "@/lib/utils";
+import { cn, date, errorText, fullDate } from "@/lib/utils";
 
 export interface ActivityViewProps {
   snapshot: Snapshot;
@@ -46,19 +46,6 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 const PAGE_SIZE = 50;
-
-function formatFullTime(timestamp: number): string {
-  if (!timestamp) return "";
-  return new Date(timestamp * 1000).toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-}
 
 function ActivitySymbolIcon({ kind }: { kind: string }) {
   if (kind === "error") return <CircleAlert size={16} />;
@@ -409,7 +396,7 @@ export function ActivityView({
                           ? new Date(item.time * 1000).toISOString()
                           : undefined
                       }
-                      title={formatFullTime(item.time)}
+                      title={fullDate(item.time, "")}
                     >
                       {date(item.time)}
                     </time>

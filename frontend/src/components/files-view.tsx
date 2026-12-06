@@ -84,7 +84,7 @@ import {
   type Source,
   type Watch,
 } from "@/lib/api";
-import { bytes, cn, count, date, errorText } from "@/lib/utils";
+import { bytes, cn, count, date, errorText, fullDate } from "@/lib/utils";
 
 const WatchDialog = lazy(() =>
   import("@/components/watch-dialog").then((m) => ({ default: m.WatchDialog })),
@@ -1912,9 +1912,16 @@ export function FilesView({
                           </span>
                         </td>
                         <td className="number-cell">{bytes(source.bytes)}</td>
-                        <td className="number-cell">
+                        <td
+                          className="number-cell date-cell"
+                          title={fullDate(
+                            sort === "newest" ? source.added : source.lastScan,
+                            sort === "newest" ? "—" : "尚未扫描",
+                          )}
+                        >
                           {date(
                             sort === "newest" ? source.added : source.lastScan,
+                            sort === "newest" ? "—" : "尚未扫描",
                           )}
                         </td>
                         <td>
@@ -2260,7 +2267,16 @@ export function FilesView({
                           bytes(entry.size)
                         )}
                       </td>
-                      <td className="number-cell date-cell">
+                      <td
+                        className="number-cell date-cell"
+                        title={fullDate(
+                          sort === "newest"
+                            ? entry.firstSeen
+                            : sort === "changed"
+                              ? entry.changed || entry.modified
+                              : entry.modified,
+                        )}
+                      >
                         {date(
                           sort === "newest"
                             ? entry.firstSeen
@@ -2579,13 +2595,13 @@ export function FilesView({
                     : bytes(detail.size)}
                 </dd>
                 <dt>修改时间</dt>
-                <dd>{date(detail.modified)}</dd>
+                <dd>{fullDate(detail.modified)}</dd>
                 <dt>首次发现</dt>
-                <dd>{date(detail.firstSeen)}</dd>
+                <dd>{fullDate(detail.firstSeen)}</dd>
                 {detail.changed > 0 && (
                   <>
                     <dt>最近变更</dt>
-                    <dd>{date(detail.changed)}</dd>
+                    <dd>{fullDate(detail.changed)}</dd>
                   </>
                 )}
                 {detail.hash && (

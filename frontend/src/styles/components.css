@@ -1167,7 +1167,7 @@
 
   .explorer-table .date-col,
   .source-table .date-col {
-    width: 132px;
+    width: 148px;
   }
 
   .explorer-table .monitor-col,
@@ -4297,7 +4297,7 @@
 
     .explorer-table .date-col,
     .source-table .date-col {
-      width: 108px;
+      width: 136px;
     }
 
     .explorer-table .monitor-col,

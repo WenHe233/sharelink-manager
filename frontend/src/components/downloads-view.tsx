@@ -57,7 +57,7 @@ import {
   type Source,
 } from "@/lib/api";
 import { getFileIcon, getFileIconClass } from "@/lib/file-icons";
-import { bytes, cn, date, errorText } from "@/lib/utils";
+import { bytes, cn, date, errorText, fullDate } from "@/lib/utils";
 
 export interface DownloadsViewProps {
   snapshot: Snapshot;
@@ -1252,7 +1252,13 @@ export function DownloadsView({
                               </>
                             )}
                           </span>
-                          <span>
+                          <span
+                            title={
+                              isCompleted && d.updated
+                                ? fullDate(d.updated)
+                                : undefined
+                            }
+                          >
                             {isCompleted
                               ? date(d.updated)
                               : `${displayPercent.toFixed(1)}%`}
@@ -1327,9 +1333,9 @@ export function DownloadsView({
                                 : "等待服务端允许下载"}
                               ，{formatRetryWait(d, nowSec)}
                               （下次尝试：
-                              {new Date(
-                                Math.max(d.nextRetryAt, d.retryNotBefore) * 1000,
-                              ).toLocaleString("zh-CN", { hour12: false })}
+                              {fullDate(
+                                Math.max(d.nextRetryAt, d.retryNotBefore),
+                              )}
                               ）
                             </p>
                             <Button

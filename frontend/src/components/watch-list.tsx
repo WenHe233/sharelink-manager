@@ -27,7 +27,7 @@ import {
   type ContextMenuItem,
 } from "@/components/ui/context-menu";
 import { api, type Snapshot, type Watch } from "@/lib/api";
-import { bytes, errorText, relative } from "@/lib/utils";
+import { bytes, errorText, fullDate, relative } from "@/lib/utils";
 
 export interface WatchListProps {
   snapshot: Snapshot;
@@ -380,7 +380,7 @@ export function WatchList({
                   </div>
 
                   <div className="watch-meta">
-                    <span>
+                    <span title={w.lastCheck ? fullDate(w.lastCheck) : undefined}>
                       {w.lastCheck
                         ? `上次检查 ${relative(w.lastCheck)}`
                         : "等待首次检查"}
